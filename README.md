@@ -1,5 +1,7 @@
 # BootWatch
 
+[![RepoShine 100/100](https://img.shields.io/badge/RepoShine-100%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/bootwatch) [![crates.io](https://img.shields.io/crates/v/bootwatch)](https://crates.io/crates/bootwatch)
+
 What starts automatically on this computer, and what is new since last time? BootWatch lists every program set to start by itself: Run keys, startup folders, services, drivers, scheduled tasks, Winlogon and the rarer hiding places on Windows, systemd, cron, autostart and shell startup files on Linux. For each one it finds the file that runs, its **SHA-256** and, on Windows, **who signed it**. It saves a baseline, and every later check shows exactly what is **new, changed or removed**, with a flag on anything that deserves a look. It never runs, changes or deletes anything.
 
 ![BootWatch showing a made-up computer with a new unsigned program in a temporary folder and a scheduled task changed to run an encoded PowerShell command](https://raw.githubusercontent.com/Brutus1066/bootwatch/main/docs/screenshot.png)
