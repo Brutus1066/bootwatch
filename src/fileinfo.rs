@@ -127,6 +127,11 @@ pub fn inspect_one(
         info.problem = Some("it is a folder, not a file".into());
         return info;
     }
+    if !meta.is_file() {
+        // A device or a pipe: reading one could wait forever.
+        info.problem = Some("not a regular file (a device, pipe or socket), not read".into());
+        return info;
+    }
     info.size = Some(meta.len());
     info.modified = modified(&meta);
     info.world_writable = world_writable(&meta);
@@ -144,7 +149,11 @@ pub fn inspect_one(
     if check_signature && signable(path) && info.sha256.is_some() {
         // Checking a signature is the slow part: reuse the last answer for identical contents.
         info.signature = match old {
-            Some(o) if o.sha256 == info.sha256 && o.signature != Signature::NotChecked => {
+            // Only a good answer is reused: "unsigned" or "invalid" can change when Windows
+            // gets a new catalog, so those are checked again (there are few of them).
+            Some(o)
+                if o.sha256 == info.sha256 && matches!(o.signature, Signature::Signed { .. }) =>
+            {
                 o.signature.clone()
             }
             _ => crate::platform::signature(path),

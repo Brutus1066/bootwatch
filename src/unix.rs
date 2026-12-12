@@ -81,7 +81,7 @@ impl Linux<'_> {
         PATH_DIRS
             .iter()
             .map(|d| format!("{d}/{name}"))
-            .find(|rel| self.root.join(rel).exists())
+            .find(|rel| self.root.join(resolve(&self.root, rel)).exists())
             .map(|rel| shown(&rel))
     }
 
@@ -118,8 +118,19 @@ impl Linux<'_> {
         ) || name.starts_with("python");
         if interpreter {
             let rest = &words[i + 1..];
-            // `sh -c '...'` runs inline code: the interpreter is all there is.
-            if !rest.iter().any(|w| w == "-c" || w == "-e" || w == "-m")
+            // `sh -c '...'`, `bash -lc`, `sh -ec`, `perl -e`, `python3 -m x`: inline code or
+            // a module, so the interpreter is all there is. (For sh and bash, -e only means
+            // "stop on errors".)
+            let shell = matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh");
+            let inline = |w: &String| match w.strip_prefix('-') {
+                Some(f) if !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                    f.contains('c')
+                        || f.contains('m')
+                        || (!shell && (f.contains('e') || f.contains('p')))
+                }
+                _ => matches!(w.as_str(), "--command" | "--eval" | "--print"),
+            };
+            if !rest.iter().any(inline)
                 && let Some(script) = rest
                     .iter()
                     .find(|w| !w.starts_with('-'))
@@ -141,14 +152,16 @@ impl Linux<'_> {
     ) {
         // A shell expression (cron runs its lines through sh) runs several programs: the
         // first one says little, so the line itself is the record.
+        // Redirections (`>/dev/null 2>&1`) do not run anything, so they are left out first.
+        let plain = without_redirections(&command);
         let shell = kind == Kind::Cron
-            && ["&", "|", ";", "`", "$(", ">", "<"]
+            && ["&", "|", ";", "`", "$(", "<("]
                 .iter()
-                .any(|op| command.contains(op));
+                .any(|op| plain.contains(op));
         let file = if shell {
             None
         } else {
-            self.program(&command).map(|p| self.file(&p))
+            self.program(&plain).map(|p| self.file(&p))
         };
         self.entries.push(Entry {
             kind,
@@ -193,6 +206,8 @@ impl Linux<'_> {
                     || f[6].ends_with("nologin")
                     || f[6].ends_with("false")
                     || f[6].ends_with("sync")
+                    || f[6].ends_with("halt")
+                    || f[6].ends_with("shutdown")
                 {
                     continue;
                 }
@@ -336,7 +351,11 @@ impl Linux<'_> {
         let mut exec = Vec::new();
         for f in files {
             let rel = f.trim_start_matches('/');
-            let Some(text) = read(&self.root.join(rel), rel, &mut self.gaps) else {
+            let Some(text) = read(
+                &self.root.join(resolve(&self.root, rel)),
+                rel,
+                &mut self.gaps,
+            ) else {
                 continue;
             };
             let mut section = String::new();
@@ -368,7 +387,13 @@ impl Linux<'_> {
         for f in files {
             h.update(f.as_bytes());
             h.update([0]);
-            h.update(std::fs::read(self.root.join(f.trim_start_matches('/'))).unwrap_or_default());
+            h.update(
+                std::fs::read(
+                    self.root
+                        .join(resolve(&self.root, f.trim_start_matches('/'))),
+                )
+                .unwrap_or_default(),
+            );
             h.update([0]);
         }
         Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -380,7 +405,11 @@ impl Linux<'_> {
         let prefix = format!("{key}=");
         for f in files {
             let rel = f.trim_start_matches('/');
-            let Some(text) = read(&self.root.join(rel), rel, &mut self.gaps) else {
+            let Some(text) = read(
+                &self.root.join(resolve(&self.root, rel)),
+                rel,
+                &mut self.gaps,
+            ) else {
                 continue;
             };
             for line in text.lines().map(str::trim) {
@@ -430,7 +459,8 @@ impl Linux<'_> {
                 else {
                     continue;
                 };
-                if !wpath.is_dir() {
+                // initrd targets run only inside the initramfs, before the real system starts.
+                if !wpath.is_dir() || target.starts_with("initrd") {
                     continue;
                 }
                 let rel = format!("{base}/{wants}");
@@ -508,7 +538,11 @@ impl Linux<'_> {
     // ---- cron ----
 
     fn crontab(&mut self, rel: &str, system: bool) {
-        let Some(text) = read(&self.root.join(rel), rel, &mut self.gaps) else {
+        let Some(text) = read(
+            &self.root.join(resolve(&self.root, rel)),
+            rel,
+            &mut self.gaps,
+        ) else {
             return;
         };
         for line in text.lines().map(str::trim) {
@@ -568,7 +602,11 @@ impl Linux<'_> {
     // ---- desktop autostart ----
 
     fn desktop(&mut self, rel: &str) {
-        let Some(text) = read(&self.root.join(rel), rel, &mut self.gaps) else {
+        let Some(text) = read(
+            &self.root.join(resolve(&self.root, rel)),
+            rel,
+            &mut self.gaps,
+        ) else {
             return;
         };
         let mut exec = None;
@@ -737,6 +775,67 @@ impl Linux<'_> {
             }
         }
     }
+}
+
+/// The command without shell redirections: `>x`, `>> x`, `2>&1`, `</dev/null`, `&>x`.
+fn without_redirections(command: &str) -> String {
+    let words = split_words_raw(command);
+    let mut out: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for w in &words {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let body = w.trim_start_matches(|c: char| c.is_ascii_digit());
+        let body = body
+            .strip_prefix('&')
+            .filter(|b| b.starts_with('>'))
+            .unwrap_or(body);
+        let rest = body
+            .strip_prefix(">>")
+            .or_else(|| body.strip_prefix('>'))
+            .or_else(|| body.strip_prefix('<'));
+        match rest {
+            // process substitution, not a redirection
+            Some(r) if r.starts_with('(') => out.push(w),
+            Some(r) => {
+                // `> file`: the target is the next word. `>&2`, `2>&1`: no target word.
+                skip_next = r.is_empty();
+            }
+            None => out.push(w),
+        }
+    }
+    out.join(" ")
+}
+
+/// Splits on spaces outside quotes, keeping the quotes (so the result can be joined back).
+fn split_words_raw(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (_, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Splits a command line into words, keeping quoted parts together.
@@ -1240,6 +1339,26 @@ pub mod tests {
         std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
         symlink("/opt/real", root.join("usr/local/bin/tool")).unwrap();
         assert_eq!(resolve(root, "usr/local/bin/tool"), "opt/real");
+        // a template unit: the enabled instance has no file of its own
+        write(
+            root,
+            "usr/lib/systemd/system/getty@.service",
+            "[Service]\nExecStart=/sbin/agetty %I\n",
+        );
+        std::fs::create_dir_all(root.join("etc/systemd/system/getty.target.wants")).unwrap();
+        symlink(
+            "/usr/lib/systemd/system/getty@tty3.service",
+            root.join("etc/systemd/system/getty.target.wants/getty@tty3.service"),
+        )
+        .unwrap();
+        let (e, _) = collect(root, &mut cache);
+        assert_eq!(
+            e.iter()
+                .find(|x| x.name == "getty@tty3.service")
+                .unwrap()
+                .command,
+            "/sbin/agetty %I"
+        );
         // /lib -> usr/lib is read once
         symlink("usr/lib", root.join("lib")).unwrap();
         write(
@@ -1249,6 +1368,63 @@ pub mod tests {
         );
         let (e, _) = collect(root, &mut cache);
         assert_eq!(e.iter().filter(|x| x.name == "v.service").count(), 1);
+    }
+
+    #[test]
+    fn redirections_and_inline_shell_code() {
+        assert_eq!(
+            without_redirections("/opt/b.sh >/dev/null 2>&1"),
+            "/opt/b.sh"
+        );
+        assert_eq!(
+            without_redirections("/opt/b.sh > /var/log/b.log 2> /dev/null"),
+            "/opt/b.sh"
+        );
+        assert_eq!(
+            without_redirections("/opt/b.sh &>/dev/null </dev/null"),
+            "/opt/b.sh"
+        );
+        assert_eq!(without_redirections("cat <(ls) | x"), "cat <(ls) | x");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "opt/backup.sh", "#!/bin/sh");
+        write(root, "bin/bash", "bash");
+        write(root, "bin/sh", "sh");
+        write(
+            root,
+            "etc/cron.d/b",
+            "0 3 * * * root /opt/backup.sh >/dev/null 2>&1\n0 4 * * * root bash -lc '/opt/backup.sh --x'\n0 5 * * * root sh -e /opt/backup.sh\n0 6 * * * root /opt/backup.sh && echo ok\n",
+        );
+        let mut cache = Cache::default();
+        let (entries, _) = collect(root, &mut cache);
+        let files: Vec<Option<&str>> = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Cron)
+            .map(|e| e.file.as_ref().map(|f| f.path.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                Some("/opt/backup.sh"),
+                Some("/bin/bash"),
+                Some("/opt/backup.sh"),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn initrd_units_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "usr/lib/systemd/system/initrd.target.wants/dracut-mount.service",
+            "[Service]\nExecStart=-/usr/bin/dracut-mount\n",
+        );
+        let mut cache = Cache::default();
+        let (entries, _) = collect(root, &mut cache);
+        assert!(!entries.iter().any(|e| e.name == "dracut-mount.service"));
     }
 
     #[test]

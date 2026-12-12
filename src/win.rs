@@ -864,7 +864,13 @@ impl Collector {
                 _ => Vec::new(),
             };
             for (i, item) in list.iter().enumerate() {
-                let normal = item.trim().eq_ignore_ascii_case("autocheck autochk *");
+                // `autocheck autochk *`, with switches on some editions (`/q /v` on Server).
+                let words: Vec<String> = item.split_whitespace().map(str::to_lowercase).collect();
+                let normal = words.len() >= 3
+                    && words[0] == "autocheck"
+                    && words[1] == "autochk"
+                    && words.last().is_some_and(|w| w == "*")
+                    && words[2..words.len() - 1].iter().all(|w| w.starts_with('/'));
                 // BootExecute programs live in System32 and are named without .exe.
                 let prog = item
                     .split_whitespace()
