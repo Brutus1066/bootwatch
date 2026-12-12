@@ -366,7 +366,7 @@ fn demo_runs_offline() {
         "{t}"
     );
     assert!(t.contains("hidden (encoded) PowerShell command"), "{t}");
-    assert!(t.contains("WMI subscription  WinUpdateCheck"), "{t}");
+    assert!(t.contains("WMI subscription  SysCheck"), "{t}");
     let o = bw(&env, &["demo", "--strict", "--all"]);
     assert!(text(&o).contains("~ UPDATED"), "{}", text(&o));
     let o = bw(&env, &["demo", "--json"]);

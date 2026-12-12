@@ -154,10 +154,10 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
     let mut wmi = entry(
         Kind::WmiSubscription,
         r"WMI root\subscription",
-        "WinUpdateCheck",
+        "SysCheck",
         r"C:\Windows\System32\mshta.exe http://updates.example.net/c.hta",
         Some(
-            "CommandLineEventConsumer; runs as SYSTEM; when: SELECT * FROM __InstanceModificationEvent WITHIN 60 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System' (filter WinUpdateCheck)",
+            "CommandLineEventConsumer; runs as SYSTEM; when: SELECT * FROM __TimerEvent WHERE TimerID='SysCheck' (filter SysCheck)",
         ),
         file(
             r"C:\Windows\System32\mshta.exe",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 (2026-12-12)
+
+- WMI event subscriptions on Windows (`root\subscription` and `root\default`): one entry per consumer, with what it runs and the queries of the filters bound to it. Any change to the consumer, a binding or a filter counts. Flagged when a command-line or script consumer is bound to a filter, when a script is kept inside WMI, and for consumer types BootWatch does not know. Windows' own Service Control Manager subscription is recognised by its exact definition and hidden from `list` unless `--all`.
+- An entry that is not seen in a place that could not be read this time is shown as `? UNREAD`, not as removed. It still counts as a change (exit 2), and `accept` keeps it in the baseline. Before, it showed as removed.
+- Snapshots record which kinds of entry were looked for and which could not be fully read. Baselines from 0.1 still load; WMI subscriptions show as new on the first check after the upgrade, with a note saying why.
+- The demo shows a new WMI subscription.
+
 ## 0.1.0 (2026-12-12)
 
 First release.

@@ -2,9 +2,9 @@
 
 [![RepoShine 100/100](https://img.shields.io/badge/RepoShine-100%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/bootwatch) [![crates.io](https://img.shields.io/crates/v/bootwatch)](https://crates.io/crates/bootwatch)
 
-What starts automatically on this computer, and what is new since last time? BootWatch lists every program set to start by itself: Run keys, startup folders, services, drivers, scheduled tasks, Winlogon and the rarer hiding places on Windows, systemd, cron, autostart and shell startup files on Linux. For each one it finds the file that runs, its **SHA-256** and, on Windows, **who signed it**. It saves a baseline, and every later check shows exactly what is **new, changed or removed**, with a flag on anything that deserves a look. It never runs, changes or deletes anything.
+What starts automatically on this computer, and what is new since last time? BootWatch lists every program set to start by itself: Run keys, startup folders, services, drivers, scheduled tasks, WMI event subscriptions, Winlogon and the rarer hiding places on Windows, systemd, cron, autostart and shell startup files on Linux. For each one it finds the file that runs, its **SHA-256** and, on Windows, **who signed it**. It saves a baseline, and every later check shows exactly what is **new, changed or removed**, with a flag on anything that deserves a look. It never runs, changes or deletes anything.
 
-![BootWatch showing a made-up computer with a new unsigned program in a temporary folder and a scheduled task changed to run an encoded PowerShell command](https://raw.githubusercontent.com/Brutus1066/bootwatch/main/docs/screenshot.png)
+![BootWatch showing a made-up computer with a new unsigned program in a temporary folder, a new WMI subscription that starts mshta with a web address, and a scheduled task changed to run an encoded PowerShell command](https://raw.githubusercontent.com/Brutus1066/bootwatch/main/docs/screenshot.png)
 
 Output of `bootwatch demo`, rendered as an image. The demo's computer and programs are made up.
 
@@ -52,7 +52,9 @@ Exit codes: `0` no changes (or the first baseline was saved), `2` changes, `1` e
 
 `accept` lists every change it accepts before saving. In the menu it asks first, and saves exactly the state it showed you.
 
-Run it from an administrator terminal on Windows, or with `sudo` on Linux, to see everything: as a normal user a few places cannot be read, and BootWatch lists them under "could not be read" rather than skipping them silently. Use the same rights each time, because the baseline is compared with what the current rights can see.
+Run it from an administrator terminal on Windows, or with `sudo` on Linux, to see everything: as a normal user a few places cannot be read, and BootWatch lists them under "could not be read" rather than skipping them silently. An entry in the baseline that is not seen now, in a place that could not be read this time, is shown as `? UNREAD` (it may still be there), not as removed; it still counts as a change, and `accept` keeps it in the baseline. Use the same rights each time, because the baseline is compared with what the current rights can see.
+
+Upgrading from 0.1: the first check after the upgrade shows WMI subscriptions as new, once, with a note saying why. 0.1 did not look at them. Check them, then `bootwatch accept`.
 
 A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Exit code `2` means something new starts automatically.
 
@@ -67,12 +69,13 @@ A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Ex
 | Winlogon Shell, Userinit, Taskman and AppSetup; BootExecute | `/etc/ld.so.preload` |
 | Image File Execution Options debuggers and SilentProcessExit monitors | Shell startup files: `/etc/profile`, `profile.d`, bashrc, zshrc, fish, in every readable home folder (from `/home`, `/root` and `/etc/passwd`) |
 | AppInit_DLLs, Active Setup, LSA authentication, notification and security packages | |
+| WMI event subscriptions in `root\subscription` and `root\default`: each consumer (what runs) with the queries of the filters bound to it (when). Command-line and script consumers run as SYSTEM | |
 
 ## How it decides
 
 1. **Find the file.** Startup entries hold command lines, not paths. BootWatch reads them the way Windows does: quoted and unquoted paths with spaces, `%windir%`-style variables, `\SystemRoot\` and `\??\` driver paths, bare names looked up in the Windows folders, and for `rundll32` and `regsvr32` the DLL they load. For a script host (PowerShell `-File`, wscript, cscript, mshta, `cmd /c x.bat`, and on Linux `python3 /opt/x.py` and the like) the script is the file, because editing a script changes no command line. An unquoted path with spaces is read the way Windows reads it, so a program planted at `C:\Program.exe` is the file it shows.
 2. **Fingerprint it.** SHA-256 of the file. On Windows, its Authenticode signature is checked with Windows' own `WinVerifyTrust`, first in the file and then in the Windows catalogs (where most Windows files are signed). Certificates are checked against what Windows already has, without going online.
-3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). A file that changed but is still validly signed by the same publisher, and is still the same program (the name in its version information did not change), is shown as **updated**. Updates do not count as changes unless you use `--strict`, so Windows and app updates do not raise an alarm every month, while a file swapped for a different program by the same publisher still does. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
+3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). For a WMI subscription, any change to the consumer, a binding or a filter counts; a script kept inside WMI is fingerprinted, not printed. A file that changed but is still validly signed by the same publisher, and is still the same program (the name in its version information did not change), is shown as **updated**. Updates do not count as changes unless you use `--strict`, so Windows and app updates do not raise an alarm every month, while a file swapped for a different program by the same publisher still does. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
 4. **Flag what deserves a look.** These are fixed rules, not guesses:
    - the file is missing, not signed, or its signature does not check out;
    - it runs from a temporary or downloads folder, or a folder anyone can write to;
@@ -82,6 +85,7 @@ A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Ex
    - a script host starts it (PowerShell, wscript, cscript, mshta), or it holds an encoded PowerShell command or a web address;
    - a cron line downloads and runs a script;
    - it uses a hiding place that is rarely legitimate (IFEO debugger, AppInit DLL, `ld.so.preload`, a changed Winlogon or BootExecute value);
+   - a WMI subscription runs a program or script when an event happens, keeps its script inside WMI, or uses a consumer type BootWatch does not know (one bound to no filter does nothing and is not flagged);
    - on Linux, it runs from a hidden or temporary folder, or any user can change the file.
 
    A flag is a reason to check an entry, not proof of harm. No flag does not mean safe.
@@ -92,7 +96,8 @@ Every file is hashed on every run, because a file's size and time are easy to fa
 
 ## What it does not look at
 
-- WMI event subscriptions, browser extensions, Office add-ins, COM object hijacks, shell extensions, print monitors, Winsock providers and boot sectors. Sysinternals [Autoruns](https://learn.microsoft.com/sysinternals/downloads/autoruns) covers more Windows locations; BootWatch adds a saved baseline with change reports, Linux, JSON and Markdown output, and open source.
+- Browser extensions, Office add-ins, COM object hijacks, shell extensions, print monitors, Winsock providers and boot sectors. Sysinternals [Autoruns](https://learn.microsoft.com/sysinternals/downloads/autoruns) covers more Windows locations; BootWatch adds a saved baseline with change reports, Linux, JSON and Markdown output, and open source.
+- WMI subscriptions outside `root\subscription` and `root\default`. A consumer type has to be registered in a namespace before it can be used there, and the standard ones are registered in these two; reading all of them (309 namespaces on a test PC) took about a minute. Temporary subscriptions, which end when the program that made them stops, are not startup entries and are not listed.
 - Services that start on demand or by a trigger, only automatic ones.
 - Whether a signed file is harmful. A valid signature says who made a file, not that it is safe.
 - macOS startup items. The macOS build can check Linux files with `--root` and compare saved snapshots.
