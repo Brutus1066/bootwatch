@@ -359,15 +359,31 @@ fn accept_with(s: ScopeArgs, confirm: &dyn Fn() -> Option<bool>) -> Result<i32, 
         }
         Some(true) => {}
     }
+    // Entries that could not be checked this time are kept: they may still be there, and
+    // the next check that can read them compares them properly.
+    let mut snap = snap;
+    let kept = d
+        .as_ref()
+        .map_or(0, |d| assess::keep_unchecked(&mut snap, d));
     store::write_atomic(&path, &snap)?;
     if s.baseline.is_none() {
         st.mark();
+    }
+    if kept > 0 {
+        println!(
+            "  Kept {} that could not be checked this time.",
+            if kept == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{kept} entries")
+            }
+        );
     }
     match d {
         Some(d) => println!(
             "  Baseline updated: {} entries, {} changes accepted.",
             snap.entries.len(),
-            d.changes.len()
+            d.changes.len() - kept
         ),
         None => println!("  Baseline saved: {} entries.", snap.entries.len()),
     }

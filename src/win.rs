@@ -613,6 +613,10 @@ struct Collector {
     gaps: Vec<String>,
 }
 
+/// What `collect` returns: the entries, the places that could not be read, and the kinds
+/// those places belong to.
+pub type Collected = (Vec<Found>, Vec<String>, Vec<Kind>);
+
 const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 const RUN_ONCE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
 const RUN_WOW: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
@@ -1274,6 +1278,27 @@ impl Collector {
     }
 }
 
+impl Collector {
+    fn wmi(&mut self) {
+        let mut consumers = Vec::new();
+        let mut filters = Vec::new();
+        let mut bindings = Vec::new();
+        for ns in WMI_NAMESPACES {
+            match read_wmi(ns) {
+                Ok((c, f, b)) => {
+                    consumers.extend(c);
+                    filters.extend(f);
+                    bindings.extend(b);
+                }
+                Err(e) => self.gaps.push(format!("WMI subscriptions in {ns}: {e}")),
+            }
+        }
+        let target = |cmd: &str| self.target(cmd);
+        let found = crate::wmi::entries(&consumers, &filters, &bindings, &target);
+        self.found.extend(found);
+    }
+}
+
 enum ComServer {
     File(String),
     Service(String),
@@ -1396,6 +1421,181 @@ fn list_tasks() -> Result<Vec<Result<RawTask, String>>, String> {
     }
 }
 
+// ---------------------------------------------------------------- WMI
+
+/// Where Windows keeps the standard consumer types. Others exist (309 namespaces on a test
+/// PC, about a minute to read them all), but a consumer type must be registered in a
+/// namespace before it can be used there.
+const WMI_NAMESPACES: [&str; 2] = [r"root\subscription", r"root\default"];
+
+/// How long to wait for WMI to hand over each object.
+const WMI_TIMEOUT_MS: i32 = 15_000;
+/// More objects than any real computer has: stop reading rather than run on.
+const WMI_MAX_OBJECTS: usize = 5_000;
+
+type WmiSets = (
+    Vec<crate::wmi::Object>,
+    Vec<crate::wmi::Object>,
+    Vec<crate::wmi::Object>,
+);
+
+/// Consumers, filters and bindings in one namespace. SELECT queries only.
+fn read_wmi(namespace: &str) -> Result<WmiSets, String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Wmi::{
+        IWbemLocator, IWbemServices, WBEM_FLAG_CONNECT_USE_MAX_WAIT, WbemLocator,
+    };
+    use windows::core::{BSTR, PCWSTR};
+    unsafe {
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("WMI is not available: {}", e.message()))?;
+        let services: IWbemServices = locator
+            .ConnectServer(
+                &BSTR::from(namespace),
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+                &BSTR::new(),
+                None,
+            )
+            .map_err(|e| wmi_error(&e))?;
+        // 10 = Windows authentication (RPC_C_AUTHN_WINNT), 0 = no authorization service.
+        CoSetProxyBlanket(
+            &services,
+            10,
+            0,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .map_err(|e| wmi_error(&e))?;
+        let get = |class: &str| query_wmi(&services, namespace, class);
+        Ok((
+            get("__EventConsumer")?,
+            get("__EventFilter")?,
+            get("__FilterToConsumerBinding")?,
+        ))
+    }
+}
+
+fn wmi_error(e: &windows::core::Error) -> String {
+    match e.code().0 as u32 {
+        0x8004_1003 | 0x8007_0005 => "access denied (run as administrator to read it)".into(),
+        0x8004_100E => "this namespace does not exist".into(),
+        _ => {
+            let m = e.message();
+            let m = m.trim();
+            if m.is_empty() {
+                format!("WMI error 0x{:08X}", e.code().0 as u32)
+            } else {
+                format!("{m} (0x{:08X})", e.code().0 as u32)
+            }
+        }
+    }
+}
+
+fn query_wmi(
+    services: &windows::Win32::System::Wmi::IWbemServices,
+    namespace: &str,
+    class: &str,
+) -> Result<Vec<crate::wmi::Object>, String> {
+    use windows::Win32::System::Wmi::{
+        IWbemClassObject, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT,
+    };
+    use windows::core::BSTR;
+    let mut out = Vec::new();
+    unsafe {
+        let objects = services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(format!("SELECT * FROM {class}")),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .map_err(|e| format!("{class}: {}", wmi_error(&e)))?;
+        loop {
+            let mut one: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned = 0u32;
+            let hr = objects.Next(WMI_TIMEOUT_MS, &mut one, &mut returned);
+            if hr.0 == WBEM_S_TIMEDOUT.0 {
+                return Err(format!(
+                    "{class}: WMI did not answer within {} seconds",
+                    WMI_TIMEOUT_MS / 1000
+                ));
+            }
+            if hr.is_err() {
+                return Err(format!(
+                    "{class}: {}",
+                    wmi_error(&windows::core::Error::from(hr))
+                ));
+            }
+            let Some(obj) = one[0].take().filter(|_| returned == 1) else {
+                break; // WBEM_S_FALSE: no more objects
+            };
+            if out.len() >= WMI_MAX_OBJECTS {
+                return Err(format!("{class}: more than {WMI_MAX_OBJECTS} objects"));
+            }
+            out.push(wmi_object(&obj, namespace));
+        }
+    }
+    Ok(out)
+}
+
+/// The properties BootWatch uses, and the full definition as MOF text.
+fn wmi_object(
+    obj: &windows::Win32::System::Wmi::IWbemClassObject,
+    namespace: &str,
+) -> crate::wmi::Object {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{BSTR, PCWSTR};
+    const PROPS: [&str; 17] = [
+        "__CLASS",
+        "__RELPATH",
+        "Name",
+        "CommandLineTemplate",
+        "ExecutablePath",
+        "ScriptingEngine",
+        "ScriptFileName",
+        "ScriptText",
+        "Filename",
+        "SourceName",
+        "EventID",
+        "ToLine",
+        "SMTPServer",
+        "Query",
+        "EventNamespace",
+        "Consumer",
+        "Filter",
+    ];
+    let mut o = crate::wmi::Object {
+        namespace: namespace.to_string(),
+        ..Default::default()
+    };
+    for p in PROPS {
+        let mut v = VARIANT::default();
+        let w = wide(p);
+        // A property this class does not have is an error: it is simply not there.
+        if unsafe { obj.Get(PCWSTR(w.as_ptr()), 0, &mut v, None, None) }.is_ok()
+            && !v.is_empty()
+            && let Ok(text) = BSTR::try_from(&v)
+        {
+            o.props.insert(p.to_ascii_lowercase(), text.to_string());
+        }
+    }
+    o.class = o.props.remove("__class").unwrap_or_default();
+    o.path = o.props.remove("__relpath").unwrap_or_default();
+    o.text = unsafe { obj.GetObjectText(0) }
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    o
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Exec { command: String, args: String },
@@ -1502,25 +1702,36 @@ pub fn parse_task(xml: &str) -> ParsedTask {
 }
 
 /// Collects every entry this user can read. Files are looked at afterwards, by the caller.
-pub fn collect() -> (Vec<Found>, Vec<String>) {
+pub fn collect() -> Collected {
     let _com = Com::init();
     let mut c = Collector {
         windir: windir(),
         found: Vec::new(),
         gaps: Vec::new(),
     };
-    c.run_keys();
-    c.startup_folders();
-    c.winlogon();
-    c.services();
-    c.tasks();
-    c.ifeo();
-    c.appinit();
-    c.active_setup();
-    c.lsa();
+    let sections: [crate::model::Section<Collector>; 10] = [
+        (Collector::run_keys, &[Kind::Run, Kind::RunOnce]),
+        (Collector::startup_folders, &[Kind::StartupFolder]),
+        (Collector::winlogon, &[Kind::Winlogon, Kind::BootExecute]),
+        (Collector::services, &[Kind::Service, Kind::Driver]),
+        (Collector::tasks, &[Kind::Task]),
+        (Collector::ifeo, &[Kind::Ifeo]),
+        (Collector::appinit, &[Kind::AppInit]),
+        (Collector::active_setup, &[Kind::ActiveSetup]),
+        (Collector::lsa, &[Kind::Lsa]),
+        (Collector::wmi, &[Kind::WmiSubscription]),
+    ];
+    let mut incomplete = Vec::new();
+    for (section, kinds) in sections {
+        let before = c.gaps.len();
+        section(&mut c);
+        if c.gaps.len() > before {
+            incomplete.extend_from_slice(kinds);
+        }
+    }
     c.gaps.sort();
     c.gaps.dedup();
-    (c.found, c.gaps)
+    (c.found, c.gaps, incomplete)
 }
 
 #[cfg(test)]
@@ -1662,7 +1873,7 @@ mod tests {
 
     #[test]
     fn this_computer_has_entries() {
-        let (found, _gaps) = collect();
+        let (found, _gaps, _) = collect();
         assert!(
             found.iter().any(|(e, _)| e.kind == Kind::Service),
             "no services found"
@@ -1680,5 +1891,35 @@ mod tests {
                 .iter()
                 .any(|(e, _)| e.kind == Kind::Winlogon && e.name == "Shell")
         );
+    }
+
+    #[test]
+    fn wmi_subscriptions_on_this_computer() {
+        let _com = Com::init();
+        // Every Windows since 7 has the Service Control Manager's own subscription.
+        let (consumers, filters, bindings) = read_wmi(r"root\subscription").unwrap();
+        assert!(!consumers.is_empty() && !filters.is_empty() && !bindings.is_empty());
+        let e = crate::wmi::entries(&consumers, &filters, &bindings, &|_| None);
+        let scm = e
+            .iter()
+            .find(|(e, _)| e.name == "SCM Event Log Consumer")
+            .unwrap_or_else(|| panic!("{e:#?}"));
+        assert!(
+            scm.0
+                .detail
+                .as_deref()
+                .unwrap()
+                .ends_with("Windows default"),
+            "{:?}",
+            scm.0.detail
+        );
+        // The definition is the same when read twice.
+        let (c2, f2, b2) = read_wmi(r"root\subscription").unwrap();
+        let again = crate::wmi::entries(&c2, &f2, &b2, &|_| None);
+        assert_eq!(
+            e.iter().map(|(e, _)| &e.definition).collect::<Vec<_>>(),
+            again.iter().map(|(e, _)| &e.definition).collect::<Vec<_>>()
+        );
+        assert!(read_wmi(r"root\no-such-namespace-bootwatch").is_err());
     }
 }

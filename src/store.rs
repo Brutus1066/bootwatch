@@ -158,6 +158,8 @@ mod tests {
             elevated: false,
             entries: vec![],
             gaps: vec!["g".into()],
+            sources: None,
+            incomplete: Vec::new(),
         };
         store.save_baseline(&s).unwrap();
         assert_eq!(store.baseline().unwrap().unwrap(), s);

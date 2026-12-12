@@ -1,7 +1,7 @@
 //! Collects a snapshot of this computer, or of a Linux system's files under a folder.
 
 use crate::fileinfo::Cache;
-use crate::model::{SNAPSHOT_SCHEMA, Signature, Snapshot};
+use crate::model::{Kind, LINUX_KINDS, SNAPSHOT_SCHEMA, Signature, Snapshot};
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -54,7 +54,11 @@ fn finish(
     elevated: bool,
     mut entries: Vec<crate::model::Entry>,
     gaps: Vec<String>,
+    sources: &[Kind],
+    mut incomplete: Vec<Kind>,
 ) -> Snapshot {
+    incomplete.sort();
+    incomplete.dedup();
     entries.sort_by(|a, b| {
         (a.kind, a.location.to_lowercase(), a.name.to_lowercase()).cmp(&(
             b.kind,
@@ -72,6 +76,8 @@ fn finish(
         elevated,
         entries,
         gaps,
+        sources: Some(sources.to_vec()),
+        incomplete,
     }
 }
 
@@ -92,8 +98,16 @@ pub fn snapshot(
                     root.display()
                 ));
             }
-            let (entries, gaps) = crate::unix::collect(root, cache);
-            Ok(finish("linux", scope, false, entries, gaps))
+            let (entries, gaps, incomplete) = crate::unix::collect(root, cache);
+            Ok(finish(
+                "linux",
+                scope,
+                false,
+                entries,
+                gaps,
+                &LINUX_KINDS,
+                incomplete,
+            ))
         }
         Scope::ThisComputer => this_computer(scope, cache, progress),
     }
@@ -105,7 +119,7 @@ fn this_computer(
     cache: &mut Cache,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Snapshot, String> {
-    let (found, gaps) = crate::win::collect();
+    let (found, gaps, incomplete) = crate::win::collect();
     let paths: Vec<String> = found.iter().filter_map(|(_, t)| t.clone()).collect();
     let files = cache.inspect_many(&paths, true, progress);
     let entries = found
@@ -121,6 +135,8 @@ fn this_computer(
         crate::win::is_elevated(),
         entries,
         gaps,
+        &crate::model::WINDOWS_KINDS,
+        incomplete,
     ))
 }
 
@@ -130,13 +146,15 @@ fn this_computer(
     cache: &mut Cache,
     _: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Snapshot, String> {
-    let (entries, gaps) = crate::unix::collect(Path::new("/"), cache);
+    let (entries, gaps, incomplete) = crate::unix::collect(Path::new("/"), cache);
     Ok(finish(
         "linux",
         scope,
         crate::unix::is_root(),
         entries,
         gaps,
+        &LINUX_KINDS,
+        incomplete,
     ))
 }
 

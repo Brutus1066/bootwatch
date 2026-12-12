@@ -22,6 +22,7 @@ pub enum Kind {
     AppInit,
     ActiveSetup,
     Lsa,
+    WmiSubscription,
     // Linux
     Systemd,
     Cron,
@@ -47,6 +48,7 @@ impl Kind {
             Kind::AppInit => "AppInit DLL",
             Kind::ActiveSetup => "Active Setup",
             Kind::Lsa => "LSA package",
+            Kind::WmiSubscription => "WMI subscription",
             Kind::Systemd => "systemd unit",
             Kind::Cron => "cron job",
             Kind::Autostart => "Desktop autostart",
@@ -56,7 +58,48 @@ impl Kind {
             Kind::ShellStartup => "Shell startup file",
         }
     }
+
+    /// Whether a snapshot looked for this kind. Snapshots saved before the `sources` field
+    /// existed (BootWatch 0.1) looked for every kind except WMI subscriptions.
+    pub fn looked_for_in(self, s: &Snapshot) -> bool {
+        match &s.sources {
+            Some(v) => v.contains(&self),
+            None => self != Kind::WmiSubscription,
+        }
+    }
 }
+
+/// A part of a collector, and the kinds of entry it finds: when it records a place it could
+/// not read, those kinds are incomplete.
+pub type Section<T> = (fn(&mut T), &'static [Kind]);
+
+/// What BootWatch looks for on Windows.
+pub const WINDOWS_KINDS: [Kind; 13] = [
+    Kind::Run,
+    Kind::RunOnce,
+    Kind::StartupFolder,
+    Kind::Service,
+    Kind::Driver,
+    Kind::Task,
+    Kind::Winlogon,
+    Kind::BootExecute,
+    Kind::Ifeo,
+    Kind::AppInit,
+    Kind::ActiveSetup,
+    Kind::Lsa,
+    Kind::WmiSubscription,
+];
+
+/// What BootWatch looks for on Linux.
+pub const LINUX_KINDS: [Kind; 7] = [
+    Kind::Systemd,
+    Kind::Cron,
+    Kind::Autostart,
+    Kind::InitScript,
+    Kind::RcLocal,
+    Kind::Preload,
+    Kind::ShellStartup,
+];
 
 /// Who signed a file (Windows Authenticode).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +231,13 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
     /// Places that could not be read, and why. They are not in `entries`.
     pub gaps: Vec<String>,
+    /// The kinds of entry looked for. Missing in snapshots from BootWatch 0.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<Kind>>,
+    /// Kinds of entry with at least one place that could not be read (see `gaps`): an entry
+    /// of such a kind that is not seen may still be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<Kind>,
 }
 
 impl Snapshot {
@@ -223,5 +273,24 @@ mod tests {
             "Größe-{guid}"
         );
         assert_eq!(generic("{abc}"), "{abc}");
+    }
+
+    #[test]
+    fn snapshots_from_0_1_still_load() {
+        let old = r#"{"schema":1,"tool":"bootwatch","version":"0.1.0","os":"windows",
+            "scope":"this computer","collected_at":"2026-12-12T00:00:00Z","elevated":false,
+            "entries":[],"gaps":[]}"#;
+        let s = Snapshot::from_json(old).unwrap();
+        assert_eq!(s.sources, None);
+        assert!(s.incomplete.is_empty());
+        assert!(Kind::Run.looked_for_in(&s));
+        assert!(!Kind::WmiSubscription.looked_for_in(&s));
+        // and a new snapshot keeps both fields
+        let mut s2 = s.clone();
+        s2.sources = Some(WINDOWS_KINDS.to_vec());
+        s2.incomplete = vec![Kind::WmiSubscription];
+        let back = Snapshot::from_json(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert_eq!(back, s2);
+        assert!(Kind::WmiSubscription.looked_for_in(&back));
     }
 }

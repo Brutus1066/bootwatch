@@ -21,7 +21,8 @@ fn machine_wide(e: &Entry) -> bool {
         | Kind::BootExecute
         | Kind::AppInit
         | Kind::Lsa
-        | Kind::Ifeo => true,
+        | Kind::Ifeo
+        | Kind::WmiSubscription => true,
         Kind::Run | Kind::RunOnce | Kind::ActiveSetup => e.location.starts_with("HKLM"),
         Kind::StartupFolder => lower(&e.location).contains("\\programdata\\"),
         Kind::Task => e.detail.as_deref().is_some_and(|d| {
@@ -61,6 +62,7 @@ pub fn flags(e: &Entry) -> Vec<String> {
             out.push("AppInit DLLs are loaded into most programs: rarely legitimate".into())
         }
         Kind::Preload => out.push("loaded into every program: rarely legitimate".into()),
+        Kind::WmiSubscription => wmi_flags(e, &mut out),
         Kind::Winlogon | Kind::BootExecute
             if e.detail.as_deref() == Some("not the Windows default") =>
         {
@@ -132,6 +134,24 @@ pub fn flags(e: &Entry) -> Vec<String> {
     }
     out.dedup();
     out
+}
+
+fn wmi_flags(e: &Entry, out: &mut Vec<String>) {
+    use crate::wmi::{NOT_BOUND, SCRIPT_IN_WMI, UNKNOWN_TYPE, class_of, runs_code};
+    let detail = e.detail.as_deref().unwrap_or("");
+    let bound = !detail.contains(NOT_BOUND);
+    if bound && runs_code(class_of(e)) {
+        out.push(
+            "runs a program or script as SYSTEM when a Windows event happens: a known way to hide persistence"
+                .into(),
+        );
+    }
+    if bound && detail.contains(UNKNOWN_TYPE) {
+        out.push("a WMI consumer type BootWatch does not know: what it does is not shown".into());
+    }
+    if e.command.contains(SCRIPT_IN_WMI) {
+        out.push("the script is kept inside WMI, not in a file".into());
+    }
 }
 
 /// `-e`, `-ec`, `-enc` ... `-encodedcommand`: every abbreviation PowerShell accepts.
@@ -242,6 +262,13 @@ pub fn is_microsoft(e: &Entry) -> bool {
     if SCRIPT_HOSTS.contains(&p.as_str()) || HOSTS.contains(&p.as_str()) {
         return false;
     }
+    // Windows' own WMI subscription runs no file: recognised by its exact definition.
+    if e.kind == Kind::WmiSubscription {
+        return e
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.ends_with("; Windows default"));
+    }
     matches!(&e.file, Some(FileInfo { signature: Signature::Signed { by, .. }, .. })
         if by.starts_with("Microsoft Windows") || by == "Microsoft Corporation")
 }
@@ -256,6 +283,9 @@ pub enum ChangeKind {
     Changed,
     /// Only the file changed, and it is still validly signed by the same signer: an update.
     Updated,
+    /// In the baseline, not seen now, and the place it lives could not be read (or was not
+    /// looked at) this time: it may still be there.
+    Unchecked,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,7 +387,15 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
         ));
     }
     if old.definition.is_some() && new.definition.is_some() && old.definition != new.definition {
-        what.push("its definition changed (the unit file or a drop-in)".into());
+        what.push(
+            match new.kind {
+                Kind::WmiSubscription => {
+                    "its definition changed (the consumer, a filter or a binding)"
+                }
+                _ => "its definition changed (the unit file or a drop-in)",
+            }
+            .into(),
+        );
     }
     let (of, nf) = (old.file.as_ref(), new.file.as_ref());
     let mut file_only = false;
@@ -465,10 +503,30 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
     let now: std::collections::HashSet<&String> = after.iter().map(|(id, _)| id).collect();
     for (id, e) in keyed(&old.entries) {
         if !now.contains(&id) {
+            // Not seen is not gone when its place could not be read this time.
+            let (change, what) = if !e.kind.looked_for_in(new) {
+                (
+                    ChangeKind::Unchecked,
+                    vec![format!(
+                        "the newer snapshot did not look at {}s",
+                        e.kind.label()
+                    )],
+                )
+            } else if new.incomplete.contains(&e.kind) {
+                (
+                    ChangeKind::Unchecked,
+                    vec![format!(
+                        "not seen now, but some {} places could not be read this time (see Unreadable): it may still be there",
+                        e.kind.label()
+                    )],
+                )
+            } else {
+                (ChangeKind::Removed, Vec::new())
+            };
             changes.push(Change {
-                change: ChangeKind::Removed,
+                change,
                 entry: e.clone(),
-                what: Vec::new(),
+                what,
                 flags: Vec::new(),
             });
         }
@@ -477,7 +535,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
         ChangeKind::New => 0,
         ChangeKind::Changed => 1,
         ChangeKind::Removed => 2,
-        ChangeKind::Updated => 3,
+        ChangeKind::Unchecked => 3,
+        ChangeKind::Updated => 4,
     };
     changes.sort_by(|a, b| {
         (order(a.change), a.entry.kind, a.entry.name.to_lowercase()).cmp(&(
@@ -493,6 +552,26 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
             "the two snapshots are of different systems ({} {}, and {} {})",
             old.os, old.scope, new.os, new.scope
         ));
+    }
+    // New entries of a kind the baseline did not look at, or could not fully read.
+    let mut new_kinds: Vec<Kind> = changes
+        .iter()
+        .filter(|c| c.change == ChangeKind::New)
+        .map(|c| c.entry.kind)
+        .collect();
+    new_kinds.dedup();
+    for k in new_kinds {
+        if !k.looked_for_in(old) {
+            notes.push(format!(
+                "the baseline was saved by a BootWatch that did not look at {}s: they show as new this once (`bootwatch accept` records them)",
+                k.label()
+            ));
+        } else if old.incomplete.contains(&k) {
+            notes.push(format!(
+                "some {} places could not be read when the baseline was saved: entries there may show as new",
+                k.label()
+            ));
+        }
     }
     if old.elevated != new.elevated {
         let (a, b) = if old.elevated {
@@ -510,6 +589,20 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
         changes,
         notes,
     }
+}
+
+/// Before a snapshot is accepted as the baseline: puts back the entries that could not be
+/// checked, so they are not forgotten while their place cannot be read. Returns how many.
+pub fn keep_unchecked(snap: &mut Snapshot, d: &Diff) -> usize {
+    let kept: Vec<Entry> = d
+        .changes
+        .iter()
+        .filter(|c| c.change == ChangeKind::Unchecked)
+        .map(|c| c.entry.clone())
+        .collect();
+    let n = kept.len();
+    snap.entries.extend(kept);
+    n
 }
 
 #[cfg(test)]
@@ -561,6 +654,8 @@ mod tests {
             elevated: false,
             entries,
             gaps: Vec::new(),
+            sources: None,
+            incomplete: Vec::new(),
         }
     }
 
@@ -1057,5 +1152,127 @@ mod tests {
             Some(file("s", "1", signed("Microsoftt Ltd"))),
         );
         assert!(!is_microsoft(&e));
+    }
+
+    fn wmi_entry(class: &str, command: &str, bound: bool) -> Entry {
+        let mut detail = format!("{class}; runs as SYSTEM");
+        if bound {
+            detail.push_str("; when: SELECT * FROM __TimerEvent (filter t)");
+        } else {
+            detail.push_str("; not bound to a filter: does nothing now");
+        }
+        let mut e = entry(
+            Kind::WmiSubscription,
+            r"WMI root\subscription",
+            "w",
+            command,
+            None,
+        );
+        e.detail = Some(detail);
+        e.definition = Some("d1".into());
+        e
+    }
+
+    #[test]
+    fn wmi_flags_and_defaults() {
+        let f = flags(&wmi_entry("CommandLineEventConsumer", "calc.exe", true));
+        assert!(f.iter().any(|x| x.contains("persistence")), "{f:?}");
+        // unbound: does nothing, so no persistence flag
+        let f = flags(&wmi_entry("CommandLineEventConsumer", "calc.exe", false));
+        assert!(!f.iter().any(|x| x.contains("persistence")), "{f:?}");
+        let f = flags(&wmi_entry(
+            "ActiveScriptEventConsumer",
+            "VBScript script stored in WMI (3 lines, sha256 0123456789ab)",
+            false,
+        ));
+        assert!(f.iter().any(|x| x.contains("inside WMI")), "{f:?}");
+        // Windows' own subscription is hidden from `list`, a look-alike is not
+        let mut scm = entry(
+            Kind::WmiSubscription,
+            r"WMI root\subscription",
+            "SCM Event Log Consumer",
+            "writes event 0 to the event log",
+            None,
+        );
+        scm.detail = Some("NTEventLogEventConsumer; when: x (filter y); Windows default".into());
+        assert!(is_microsoft(&scm) && flags(&scm).is_empty());
+        scm.detail = Some("NTEventLogEventConsumer; when: x (filter Windows default)".into());
+        assert!(!is_microsoft(&scm));
+        let mut e = wmi_entry("CommandLineEventConsumer", "calc.exe", true);
+        assert!(machine_wide(&e));
+        // a changed definition says what kind of definition
+        let old = e.clone();
+        e.definition = Some("d2".into());
+        let (_, what) = compare(&old, &e).unwrap();
+        assert_eq!(
+            what,
+            ["its definition changed (the consumer, a filter or a binding)"]
+        );
+    }
+
+    #[test]
+    fn not_seen_is_not_removed_when_its_place_could_not_be_read() {
+        let wmi = wmi_entry("CommandLineEventConsumer", "calc.exe", true);
+        let run = entry(Kind::Run, RUN, "Gone", r"C:\gone.exe", None);
+        let mut old = snap(vec![wmi.clone(), run]);
+        old.sources = Some(crate::model::WINDOWS_KINDS.to_vec());
+        let mut new = snap(vec![]);
+        new.sources = old.sources.clone();
+        new.incomplete = vec![Kind::WmiSubscription];
+        new.gaps = vec![r"WMI subscriptions in root\subscription: access denied".into()];
+        let d = diff(&old, &new);
+        let kinds: Vec<(ChangeKind, Kind)> =
+            d.changes.iter().map(|c| (c.change, c.entry.kind)).collect();
+        // The Run key place was read fine: that one really is gone.
+        assert_eq!(
+            kinds,
+            [
+                (ChangeKind::Removed, Kind::Run),
+                (ChangeKind::Unchecked, Kind::WmiSubscription)
+            ]
+        );
+        assert!(d.changes[1].what[0].contains("may still be there"));
+        // Still counts: a check that could not read something is not "no changes".
+        assert_eq!(d.important(), 2);
+        // Accepting keeps the unchecked entry in the baseline, not the removed one.
+        let mut accepted = new.clone();
+        assert_eq!(keep_unchecked(&mut accepted, &d), 1);
+        assert_eq!(accepted.entries, std::slice::from_ref(&wmi));
+        // Once WMI can be read again and the entry is there, nothing changed.
+        let mut later = snap(vec![wmi]);
+        later.sources = old.sources.clone();
+        assert!(diff(&accepted, &later).changes.is_empty());
+    }
+
+    #[test]
+    fn a_baseline_from_0_1_and_wmi() {
+        // 0.1 baselines have no `sources`: they never looked at WMI.
+        let old = snap(vec![]);
+        assert_eq!(old.sources, None);
+        let mut new = snap(vec![wmi_entry(
+            "CommandLineEventConsumer",
+            "calc.exe",
+            true,
+        )]);
+        new.sources = Some(crate::model::WINDOWS_KINDS.to_vec());
+        let d = diff(&old, &new);
+        // Still new (hiding it could hide an intruder), with a note saying why.
+        assert_eq!(d.changes[0].change, ChangeKind::New);
+        assert_eq!(d.notes.len(), 1);
+        assert!(
+            d.notes[0].contains("did not look at WMI subscriptions"),
+            "{:?}",
+            d.notes
+        );
+        // And the other way round: comparing to a 0.1 snapshot, WMI entries are not "removed".
+        let back = diff(&new, &old);
+        assert_eq!(back.changes[0].change, ChangeKind::Unchecked);
+        // A baseline that could not read WMI: new entries there get a note too.
+        let mut partial = snap(vec![]);
+        partial.sources = Some(crate::model::WINDOWS_KINDS.to_vec());
+        partial.incomplete = vec![Kind::WmiSubscription];
+        let d = diff(&partial, &new);
+        assert_eq!(d.changes[0].change, ChangeKind::New);
+        assert!(d.notes[0].contains("could not be read when the baseline was saved"));
     }
 }

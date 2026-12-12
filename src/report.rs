@@ -86,6 +86,7 @@ fn short_kind(k: Kind) -> &'static str {
         Kind::AppInit => "AppInit",
         Kind::ActiveSetup => "Active Setup",
         Kind::Lsa => "LSA",
+        Kind::WmiSubscription => "WMI",
         Kind::Systemd => "systemd",
         Kind::Cron => "cron",
         Kind::Autostart => "Autostart",
@@ -180,6 +181,11 @@ pub fn summary(s: &Snapshot, all: bool) {
 
 fn signature_text(e: &Entry) -> (Style, String) {
     match &e.file {
+        None if e.kind == Kind::WmiSubscription
+            && !crate::wmi::runs_code(crate::wmi::class_of(e)) =>
+        {
+            (DIM, "runs no program".into())
+        }
         None => (DIM, "no file found".into()),
         Some(f) if !f.exists => (RED, "file missing".into()),
         Some(f) => match &f.signature {
@@ -311,6 +317,7 @@ fn change_tag(k: ChangeKind) -> (Style, &'static str) {
         ChangeKind::Changed => (YELLOW, "~ CHANGED"),
         ChangeKind::Removed => (CYAN, "- REMOVED"),
         ChangeKind::Updated => (DIM, "~ UPDATED"),
+        ChangeKind::Unchecked => (YELLOW, "? UNREAD "),
     }
 }
 
@@ -403,8 +410,9 @@ pub fn changes(d: &Diff, strict: bool, all: bool) {
     }
     println!();
     let v = verdict(d, strict);
+    let unchecked = d.count(ChangeKind::Unchecked);
     let parts = format!(
-        "{} new, {} changed, {} removed",
+        "{} new, {} changed, {} removed{}",
         d.count(ChangeKind::New),
         d.count(ChangeKind::Changed)
             + if strict {
@@ -412,7 +420,12 @@ pub fn changes(d: &Diff, strict: bool, all: bool) {
             } else {
                 0
             },
-        d.count(ChangeKind::Removed)
+        d.count(ChangeKind::Removed),
+        if unchecked > 0 {
+            format!(", {unchecked} could not be checked")
+        } else {
+            String::new()
+        }
     );
     match v {
         Verdict::NoChanges => println!(
@@ -567,6 +580,7 @@ pub fn markdown(s: &Snapshot, d: Option<&Diff>, v: Verdict) -> String {
             (ChangeKind::New, "New"),
             (ChangeKind::Changed, "Changed"),
             (ChangeKind::Removed, "Removed"),
+            (ChangeKind::Unchecked, "Not seen, could not be checked"),
             (ChangeKind::Updated, "Updated, same signer"),
         ] {
             let list: Vec<&Change> = d.changes.iter().filter(|c| c.change == k).collect();

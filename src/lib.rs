@@ -13,3 +13,4 @@ pub mod store;
 pub mod unix;
 #[cfg(windows)]
 pub mod win;
+pub mod wmi;

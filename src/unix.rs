@@ -14,6 +14,8 @@ pub struct Linux<'a> {
     pub root: PathBuf,
     pub entries: Vec<Entry>,
     pub gaps: Vec<String>,
+    /// Kinds with a place that could not be read.
+    pub incomplete: Vec<Kind>,
     pub cache: &'a mut Cache,
 }
 
@@ -233,11 +235,20 @@ impl Linux<'_> {
     }
 
     pub fn collect(&mut self) {
-        self.systemd();
-        self.cron();
-        self.autostart();
-        self.rc();
-        self.shells();
+        let sections: [crate::model::Section<Self>; 5] = [
+            (Self::systemd, &[Kind::Systemd]),
+            (Self::cron, &[Kind::Cron]),
+            (Self::autostart, &[Kind::Autostart]),
+            (Self::rc, &[Kind::RcLocal, Kind::Preload, Kind::InitScript]),
+            (Self::shells, &[Kind::ShellStartup]),
+        ];
+        for (section, kinds) in sections {
+            let before = self.gaps.len();
+            section(self);
+            if self.gaps.len() > before {
+                self.incomplete.extend_from_slice(kinds);
+            }
+        }
     }
 
     // ---- systemd ----
@@ -928,17 +939,18 @@ fn normalize_dots(p: &str) -> String {
 }
 
 /// Collects everything under `root`.
-pub fn collect(root: &Path, cache: &mut Cache) -> (Vec<Entry>, Vec<String>) {
+pub fn collect(root: &Path, cache: &mut Cache) -> (Vec<Entry>, Vec<String>, Vec<Kind>) {
     let mut l = Linux {
         root: root.to_path_buf(),
         entries: Vec::new(),
         gaps: Vec::new(),
+        incomplete: Vec::new(),
         cache,
     };
     l.collect();
     l.gaps.sort();
     l.gaps.dedup();
-    (l.entries, l.gaps)
+    (l.entries, l.gaps, l.incomplete)
 }
 
 /// Whether this process runs as root, from /proc (no C library call needed).
@@ -1021,12 +1033,28 @@ pub mod tests {
     }
 
     #[test]
+    fn an_unreadable_place_marks_only_its_own_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where a folder should be cannot be listed, as root or not.
+        write(dir.path(), "etc/cron.d", "not a folder\n");
+        write(dir.path(), "etc/rc.local", "#!/bin/sh\nexit 0\n");
+        let mut cache = Cache::default();
+        let (_, gaps, incomplete) = collect(dir.path(), &mut cache);
+        assert!(
+            gaps.iter().any(|g| g.starts_with("/etc/cron.d")),
+            "{gaps:?}"
+        );
+        assert_eq!(incomplete, [Kind::Cron]);
+    }
+
+    #[test]
     fn finds_each_kind() {
         let dir = tempfile::tempdir().unwrap();
         sample(dir.path());
         let mut cache = Cache::default();
-        let (entries, gaps) = collect(dir.path(), &mut cache);
+        let (entries, gaps, incomplete) = collect(dir.path(), &mut cache);
         assert!(gaps.is_empty(), "{gaps:?}");
+        assert!(incomplete.is_empty(), "{incomplete:?}");
         let find = |k: Kind, name: &str| {
             entries
                 .iter()
@@ -1105,7 +1133,7 @@ pub mod tests {
             "[Service]\nExecStart=/sbin/agetty %I\n",
         );
         let mut cache = Cache::default();
-        let (entries, _) = collect(root, &mut cache);
+        let (entries, _, _) = collect(root, &mut cache);
         let g = entries
             .iter()
             .find(|e| e.name == "getty@tty1.service")
@@ -1174,7 +1202,7 @@ pub mod tests {
         );
         write(root, "usr/bin/clean", "x");
         let mut cache = Cache::default();
-        let (entries, _) = collect(root, &mut cache);
+        let (entries, _, _) = collect(root, &mut cache);
         let get = |n: &str| {
             entries
                 .iter()
@@ -1223,7 +1251,7 @@ pub mod tests {
             "# a comment /not/this.so\n/lib/a.so:/lib/b.so /lib/c.so # trailing /nor/this.so\n",
         );
         let mut cache = Cache::default();
-        let (entries, _) = collect(root, &mut cache);
+        let (entries, _, _) = collect(root, &mut cache);
         let crons: Vec<Option<&str>> = entries
             .iter()
             .filter(|e| e.kind == Kind::Cron)
@@ -1271,7 +1299,7 @@ pub mod tests {
             "[Unit]\nExecStart=/not/a/service/line\n",
         );
         let mut cache = Cache::default();
-        let (e1, _) = collect(root, &mut cache);
+        let (e1, _, _) = collect(root, &mut cache);
         let unit = e1.iter().find(|e| e.name == "my-web-app.service").unwrap();
         assert_eq!(
             unit.command, "/usr/bin/app",
@@ -1288,7 +1316,7 @@ pub mod tests {
             "etc/systemd/system/my-.service.d/10-x.conf",
             "[Service]\nExecStartPre=/tmp/other\n",
         );
-        let (e2, _) = collect(root, &mut cache);
+        let (e2, _, _) = collect(root, &mut cache);
         let again = e2.iter().find(|e| e.name == "my-web-app.service").unwrap();
         assert_ne!(unit.definition, again.definition);
         assert_eq!(unit.command, again.command);
@@ -1313,7 +1341,7 @@ pub mod tests {
         )
         .unwrap();
         let mut cache = Cache::default();
-        let (e, _) = collect(root, &mut cache);
+        let (e, _, _) = collect(root, &mut cache);
         assert_eq!(
             e.iter().find(|x| x.name == "ssh.service").unwrap().command,
             "/usr/sbin/sshd -D"
@@ -1324,7 +1352,7 @@ pub mod tests {
             "etc/systemd/system/ssh.service",
             "[Service]\nExecStart=/tmp/evil\n",
         );
-        let (e, _) = collect(root, &mut cache);
+        let (e, _, _) = collect(root, &mut cache);
         assert_eq!(
             e.iter().find(|x| x.name == "ssh.service").unwrap().command,
             "/tmp/evil"
@@ -1332,7 +1360,7 @@ pub mod tests {
         // masked units do not start
         std::fs::remove_file(root.join("etc/systemd/system/ssh.service")).unwrap();
         symlink("/dev/null", root.join("etc/systemd/system/ssh.service")).unwrap();
-        let (e, _) = collect(root, &mut cache);
+        let (e, _, _) = collect(root, &mut cache);
         assert!(!e.iter().any(|x| x.name == "ssh.service"));
         // an absolute link for a program resolves inside the root, never on this computer
         write(root, "opt/real", "inside");
@@ -1351,7 +1379,7 @@ pub mod tests {
             root.join("etc/systemd/system/getty.target.wants/getty@tty3.service"),
         )
         .unwrap();
-        let (e, _) = collect(root, &mut cache);
+        let (e, _, _) = collect(root, &mut cache);
         assert_eq!(
             e.iter()
                 .find(|x| x.name == "getty@tty3.service")
@@ -1366,7 +1394,7 @@ pub mod tests {
             "usr/lib/systemd/system/multi-user.target.wants/v.service",
             "[Service]\nExecStart=/usr/bin/v\n",
         );
-        let (e, _) = collect(root, &mut cache);
+        let (e, _, _) = collect(root, &mut cache);
         assert_eq!(e.iter().filter(|x| x.name == "v.service").count(), 1);
     }
 
@@ -1396,7 +1424,7 @@ pub mod tests {
             "0 3 * * * root /opt/backup.sh >/dev/null 2>&1\n0 4 * * * root bash -lc '/opt/backup.sh --x'\n0 5 * * * root sh -e /opt/backup.sh\n0 6 * * * root /opt/backup.sh && echo ok\n",
         );
         let mut cache = Cache::default();
-        let (entries, _) = collect(root, &mut cache);
+        let (entries, _, _) = collect(root, &mut cache);
         let files: Vec<Option<&str>> = entries
             .iter()
             .filter(|e| e.kind == Kind::Cron)
@@ -1423,7 +1451,7 @@ pub mod tests {
             "[Service]\nExecStart=-/usr/bin/dracut-mount\n",
         );
         let mut cache = Cache::default();
-        let (entries, _) = collect(root, &mut cache);
+        let (entries, _, _) = collect(root, &mut cache);
         assert!(!entries.iter().any(|e| e.name == "dracut-mount.service"));
     }
 

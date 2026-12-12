@@ -366,11 +366,12 @@ fn demo_runs_offline() {
         "{t}"
     );
     assert!(t.contains("hidden (encoded) PowerShell command"), "{t}");
+    assert!(t.contains("WMI subscription  WinUpdateCheck"), "{t}");
     let o = bw(&env, &["demo", "--strict", "--all"]);
     assert!(text(&o).contains("~ UPDATED"), "{}", text(&o));
     let o = bw(&env, &["demo", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["changes"].as_array().unwrap().len(), 5);
+    assert_eq!(v["changes"].as_array().unwrap().len(), 6);
     assert!(!env.data.exists(), "the demo wrote data");
 }
 
