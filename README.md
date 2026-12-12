@@ -68,7 +68,7 @@ A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Ex
 
 1. **Find the file.** Startup entries hold command lines, not paths. BootWatch reads them the way Windows does: quoted and unquoted paths with spaces, `%windir%`-style variables, `\SystemRoot\` and `\??\` driver paths, bare names looked up in the Windows folders, and for `rundll32` and `regsvr32` the DLL they load.
 2. **Fingerprint it.** SHA-256 of the file. On Windows, its Authenticode signature is checked with Windows' own `WinVerifyTrust`, first in the file and then in the Windows catalogs (where most Windows files are signed). Certificates are checked against what Windows already has, without going online.
-3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). A file that changed but is still validly signed by the same publisher is shown as **updated**, and does not count as a change unless you use `--strict`, so Windows and app updates do not raise an alarm every month. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
+3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). A file that changed but is still validly signed by the same publisher, and is still the same program (the name in its version information did not change), is shown as **updated**. Updates do not count as changes unless you use `--strict`, so Windows and app updates do not raise an alarm every month, while a file swapped for a different program by the same publisher still does. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
 4. **Flag what deserves a look.** These are fixed rules, not guesses:
    - the file is missing, not signed, or its signature does not check out;
    - it runs from a temporary or downloads folder, or a folder anyone can write to;
@@ -82,7 +82,7 @@ A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Ex
 
 Microsoft's own signed entries with no flags are hidden from `list` unless you add `--all`. Every check still compares them.
 
-A second run is quick: files whose size and time have not changed are not hashed or verified again.
+Every file is hashed on every run, because a file's size and time are easy to fake. Checking a signature is the slow part, so its result is reused when a file's contents are identical to last time. A full check takes under a second on a typical PC.
 
 ## What it does not look at
 
