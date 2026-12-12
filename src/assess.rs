@@ -278,10 +278,27 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
     if what.is_empty() {
         return None;
     }
+    // An update: same signer and the same program (its own name did not change). A file
+    // swapped for another program by the same signer is a change, not an update.
     let signed_same = matches!(
-        (of.map(|f| &f.signature), nf.map(|f| &f.signature)),
-        (Some(Signature::Signed { by: a, .. }), Some(Signature::Signed { by: b, .. })) if a == b
+        (of, nf),
+        (Some(a), Some(b)) if matches!((&a.signature, &b.signature),
+            (Signature::Signed { by: x, .. }, Signature::Signed { by: y, .. }) if x == y)
+            && a.original_name.as_deref().map(str::to_lowercase) == b.original_name.as_deref().map(str::to_lowercase)
     );
+    if file_only
+        && !signed_same
+        && let (Some(a), Some(b)) = (of, nf)
+        && a.original_name.is_some()
+        && b.original_name.is_some()
+        && a.original_name != b.original_name
+    {
+        what.push(format!(
+            "now a different program: {} (was {})",
+            b.original_name.as_deref().unwrap_or("?"),
+            a.original_name.as_deref().unwrap_or("?")
+        ));
+    }
     let kind = if file_only && what.len() == 1 && signed_same {
         ChangeKind::Updated
     } else {
@@ -379,6 +396,7 @@ mod tests {
             signature: sig,
             problem: None,
             world_writable: false,
+            original_name: None,
         }
     }
 
@@ -465,6 +483,44 @@ mod tests {
         );
         assert_eq!(d.important(), 3);
         assert_eq!(d.changes[1].what, ["the file's contents changed"]);
+    }
+
+    #[test]
+    fn a_swap_for_another_program_by_the_same_signer_is_a_change() {
+        let mut f = file(
+            r"C:\Windows\System32\svc.exe",
+            "1",
+            signed("Microsoft Windows"),
+        );
+        f.original_name = Some("svc.exe".into());
+        let a = entry(
+            Kind::Service,
+            "HKLM",
+            "Svc",
+            r"C:\Windows\System32\svc.exe",
+            Some(f.clone()),
+        );
+        let mut b = a.clone();
+        let mut g = f.clone();
+        g.sha256 = Some("2".into());
+        g.original_name = Some("Cmd.Exe".into());
+        b.file = Some(g.clone());
+        let d = diff(&snap(vec![a.clone()]), &snap(vec![b]));
+        assert_eq!(d.changes[0].change, ChangeKind::Changed);
+        assert!(
+            d.changes[0]
+                .what
+                .iter()
+                .any(|w| w.contains("now a different program: Cmd.Exe"))
+        );
+        // the same program, updated: an update (case of the name does not matter)
+        let mut c = a.clone();
+        g.original_name = Some("SVC.EXE".into());
+        c.file = Some(g);
+        assert_eq!(
+            diff(&snap(vec![a]), &snap(vec![c])).changes[0].change,
+            ChangeKind::Updated
+        );
     }
 
     #[test]

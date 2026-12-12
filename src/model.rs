@@ -88,6 +88,10 @@ pub struct FileInfo {
     pub signature: Signature,
     /// Why the file could not be read, if it could not.
     pub problem: Option<String>,
+    /// Windows: the program's own name from its version information (OriginalFilename),
+    /// which stays the same across updates of the same program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
     /// Linux: the file can be changed by any user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub world_writable: bool,

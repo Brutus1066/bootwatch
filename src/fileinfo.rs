@@ -1,6 +1,6 @@
 //! Looks at the file an entry runs: whether it exists, its size, time, SHA-256 and (on
-//! Windows) its signature. Results from the last snapshot are reused when the size and time
-//! are unchanged, so a second run does not hash and verify everything again.
+//! Windows) its signature. Every file is hashed on every run; the signature check, which is
+//! the slow part, is reused from the last snapshot when the contents are identical.
 
 use crate::model::{FileInfo, Signature, Snapshot};
 use sha2::{Digest, Sha256};
@@ -90,6 +90,7 @@ pub fn inspect_one(
         signature: Signature::NotChecked,
         problem: None,
         world_writable: false,
+        original_name: None,
     };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -108,25 +109,24 @@ pub fn inspect_one(
     info.size = Some(meta.len());
     info.modified = modified(&meta);
     info.world_writable = world_writable(&meta);
-    if let Some(old) = old
-        && old.size == info.size
-        && old.modified == info.modified
-        && (old.signature != Signature::NotChecked || !check_signature || !signable(path))
-    {
-        info.sha256 = old.sha256.clone();
-        info.signature = old.signature.clone();
-        return info;
-    }
     if meta.len() > MAX_HASH {
         info.problem = Some("larger than 1 GiB, not hashed".into());
     } else {
+        // Always hashed: size and time are easy to fake, contents are not.
         match sha256(path) {
             Ok(h) => info.sha256 = Some(h),
             Err(e) => info.problem = Some(format!("could not read it: {e}")),
         }
     }
     if check_signature && signable(path) && info.sha256.is_some() {
-        info.signature = crate::platform::signature(path);
+        // Checking a signature is the slow part: reuse the last answer for identical contents.
+        info.signature = match old {
+            Some(o) if o.sha256 == info.sha256 && o.signature != Signature::NotChecked => {
+                o.signature.clone()
+            }
+            _ => crate::platform::signature(path),
+        };
+        info.original_name = crate::platform::original_name(path);
     }
     info
 }
@@ -200,32 +200,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hashes_and_reuses() {
+    fn hashes_every_time_and_reuses_only_signatures() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.txt");
+        let p = dir.path().join("a.exe");
         std::fs::write(&p, "abc").unwrap();
         let mut cache = Cache::default();
-        let i = inspect(&p, "/a.txt", &mut cache, false);
+        let i = inspect(&p, "/a.exe", &mut cache, false);
         assert!(i.exists);
         assert_eq!(i.size, Some(3));
         assert_eq!(
             i.sha256.as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
-        // a cached answer is used while size and time are unchanged
-        let mut fake = i.clone();
-        fake.sha256 = Some("cached".into());
-        cache.known.insert("/a.txt".into(), fake);
-        assert_eq!(
-            inspect(&p, "/a.txt", &mut cache, false).sha256.as_deref(),
-            Some("cached")
-        );
-        // a change in size is noticed
-        std::fs::write(&p, "abcd").unwrap();
-        assert_ne!(
-            inspect(&p, "/a.txt", &mut cache, false).sha256.as_deref(),
-            Some("cached")
-        );
+        // a remembered signature is reused for the same contents...
+        let mut known = i.clone();
+        known.signature = Signature::Signed {
+            by: "Remembered".into(),
+            catalog: false,
+        };
+        let again = inspect_one(&p, "/a.exe", Some(&known), true);
+        assert_eq!(again.signature, known.signature);
+        // ...but not when the contents changed, even with the same size and time faked
+        let mut stale = known.clone();
+        stale.sha256 = Some("something else".into());
+        let fresh = inspect_one(&p, "/a.exe", Some(&stale), true);
+        assert_eq!(fresh.sha256, i.sha256);
+        assert_ne!(fresh.signature, known.signature);
     }
 
     #[test]

@@ -545,6 +545,63 @@ pub fn signature(path: &Path) -> Signature {
     }
 }
 
+/// The OriginalFilename from a program's version information, if it has one.
+pub fn original_name(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let w = path_wide(path);
+    unsafe {
+        let size = GetFileVersionInfoSizeW(w.as_ptr(), null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        if GetFileVersionInfoW(w.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let query = |sub: &str| -> Option<(*const u8, u32)> {
+            let mut ptr: *mut core::ffi::c_void = null_mut();
+            let mut len = 0u32;
+            let q = wide(sub);
+            let ok = VerQueryValueW(data.as_ptr().cast(), q.as_ptr(), &mut ptr, &mut len);
+            (ok != 0 && !ptr.is_null() && len > 0).then_some((ptr as *const u8, len))
+        };
+        // Languages and code pages the file has strings for; then the usual English ones.
+        let mut pairs: Vec<(u16, u16)> = Vec::new();
+        if let Some((p, len)) = query(r"\VarFileInfo\Translation") {
+            for i in 0..(len as usize / 4) {
+                let lang = std::ptr::read_unaligned(p.add(i * 4) as *const u16);
+                let cp = std::ptr::read_unaligned(p.add(i * 4 + 2) as *const u16);
+                pairs.push((lang, cp));
+            }
+        }
+        pairs.extend([(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]);
+        for (lang, cp) in pairs {
+            if let Some((p, len)) = query(&format!(
+                r"\StringFileInfo\{lang:04x}{cp:04x}\OriginalFilename"
+            )) {
+                // len counts UTF-16 characters, including the closing zero.
+                let chars = std::slice::from_raw_parts(p as *const u16, len as usize);
+                let name = from_wide(chars).trim().to_string();
+                // Windows reads these strings from the language file: "cmd.exe.mui".
+                let name = match name.len().checked_sub(4) {
+                    Some(n)
+                        if name.is_char_boundary(n) && name[n..].eq_ignore_ascii_case(".mui") =>
+                    {
+                        name[..n].to_string()
+                    }
+                    _ => name,
+                };
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+}
+
 // ---------------------------------------------------------------- collector
 
 /// An entry and the file it runs, if one could be worked out.
@@ -1523,6 +1580,19 @@ mod tests {
         let fake = dir.path().join("fake.exe");
         std::fs::write(&fake, b"MZ not a real program").unwrap();
         assert_eq!(signature(&fake), Signature::Unsigned);
+    }
+
+    #[test]
+    fn original_names() {
+        let cmd = Path::new(&windir()).join(r"System32\cmd.exe");
+        assert_eq!(
+            original_name(&cmd).map(|n| n.to_lowercase()).as_deref(),
+            Some("cmd.exe")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake.exe");
+        std::fs::write(&fake, b"MZ").unwrap();
+        assert_eq!(original_name(&fake), None);
     }
 
     #[test]

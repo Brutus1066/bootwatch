@@ -13,6 +13,7 @@ fn file(path: &str, sha: &str, sig: Signature) -> Option<FileInfo> {
         signature: sig,
         problem: None,
         world_writable: false,
+        original_name: None,
     })
 }
 

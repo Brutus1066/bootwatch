@@ -14,6 +14,16 @@ pub fn signature(_: &Path) -> Signature {
     Signature::NotChecked
 }
 
+#[cfg(windows)]
+pub fn original_name(path: &Path) -> Option<String> {
+    crate::win::original_name(path)
+}
+
+#[cfg(not(windows))]
+pub fn original_name(_: &Path) -> Option<String> {
+    None
+}
+
 /// What to look at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
