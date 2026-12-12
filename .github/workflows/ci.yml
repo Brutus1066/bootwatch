@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: The menu opens in a real terminal
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked
+          printf 'q\n' | script -qec ./target/debug/bootwatch /dev/null | tee menu.txt
+          grep -q 'Quit' menu.txt
+      - name: Check this computer twice (baseline, then no changes)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          export BOOTWATCH_DATA="$RUNNER_TEMP/bw"
+          cargo run --locked -- check
+          # 2 (changes) is possible if the runner changed something in between; 1 is not
+          cargo run --locked -- check || [ $? -eq 2 ]
+          cargo run --locked -- list
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --all-targets --locked

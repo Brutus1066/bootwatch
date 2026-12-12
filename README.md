@@ -1,0 +1,110 @@
+# BootWatch
+
+What starts automatically on this computer, and what is new since last time? BootWatch lists every program set to start by itself: Run keys, startup folders, services, drivers, scheduled tasks, Winlogon and the rarer hiding places on Windows, systemd, cron, autostart and shell startup files on Linux. For each one it finds the file that runs, its **SHA-256** and, on Windows, **who signed it**. It saves a baseline, and every later check shows exactly what is **new, changed or removed**, with a flag on anything that deserves a look. It never runs, changes or deletes anything.
+
+![BootWatch showing a made-up computer with a new unsigned program in a temporary folder and a scheduled task changed to run an encoded PowerShell command](https://raw.githubusercontent.com/Brutus1066/bootwatch/main/docs/screenshot.png)
+
+Output of `bootwatch demo`, rendered as an image. The demo's computer and programs are made up.
+
+## Install
+
+Windows, in PowerShell (no administrator rights needed):
+
+```
+irm https://raw.githubusercontent.com/Brutus1066/bootwatch/main/install.ps1 | iex
+```
+
+Linux:
+
+```
+curl -fsSL https://raw.githubusercontent.com/Brutus1066/bootwatch/main/install.sh | sh
+```
+
+Or `cargo install bootwatch --locked`, or download a binary from the releases page: Windows x64, Linux x64 and arm64 (static), macOS Apple silicon and Intel. Each release has a `SHA256SUMS.txt` and build attestations (`gh attestation verify FILE -R Brutus1066/bootwatch`).
+
+## Usage
+
+After installing, `bootwatch` works from any PowerShell, Command Prompt or terminal window. Run it with nothing after it to get the menu. Or use the commands directly:
+
+```
+bootwatch check            # what changed since the baseline (the first run saves it)
+bootwatch list             # what starts automatically, Microsoft's own entries hidden
+bootwatch list --all       # everything, with file paths and hashes
+bootwatch accept           # accept what starts now as the new baseline
+bootwatch save before.json # save a snapshot to a file
+bootwatch diff before.json after.json
+bootwatch demo             # example with a made-up computer, offline
+```
+
+| Option | |
+|---|---|
+| `--json` | print JSON instead of a report |
+| `--all` | list everything: every updated file, full commands, hashes |
+| `--strict` | also count files updated by the same signer as changes |
+| `--report FILE` | also save the report: `.md` (Markdown) or `.json` |
+| `--root DIR` | check a Linux system's files under a folder (a mounted disk, a container, a backup) instead of this computer |
+| `--baseline FILE` | use this baseline file instead of the usual one |
+| `--data-dir DIR` | where baselines are kept (also `BOOTWATCH_DATA`) |
+
+Exit codes: `0` no changes (or the first baseline was saved), `2` changes, `1` error.
+
+Run it from an administrator terminal on Windows, or with `sudo` on Linux, to see everything: as a normal user a few places cannot be read, and BootWatch lists them under "could not be read" rather than skipping them silently. Use the same rights each time, because the baseline is compared with what the current rights can see.
+
+A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Exit code `2` means something new starts automatically.
+
+## What it looks at
+
+| Windows | Linux |
+|---|---|
+| Run and RunOnce keys (machine, 32-bit and user), policy Run keys, with Task Manager's on/off state | systemd units enabled in `.wants` and `.requires` folders, system and user, with drop-in files that replace `ExecStart`, and the services that timers, sockets and paths start |
+| Startup folders (user and all users), shortcuts resolved to their target | cron: `/etc/crontab`, `cron.d`, the hourly, daily, weekly and monthly folders, user crontabs |
+| Services and drivers that start at boot, at system start or automatically, with the DLL of shared-process services | Desktop autostart files (`/etc/xdg/autostart`, `~/.config/autostart`) |
+| Scheduled tasks, hidden ones included: program actions and COM handlers, triggers, account | init.d scripts linked into runlevels 2, 3 and 5, `rc.local` |
+| Winlogon Shell, Userinit, Taskman and AppSetup; BootExecute | `/etc/ld.so.preload` |
+| Image File Execution Options debuggers and SilentProcessExit monitors | Shell startup files: `/etc/profile`, `profile.d`, bashrc, zshrc, fish, in every readable home folder |
+| AppInit_DLLs, Active Setup, LSA authentication, notification and security packages | |
+
+## How it decides
+
+1. **Find the file.** Startup entries hold command lines, not paths. BootWatch reads them the way Windows does: quoted and unquoted paths with spaces, `%windir%`-style variables, `\SystemRoot\` and `\??\` driver paths, bare names looked up in the Windows folders, and for `rundll32` and `regsvr32` the DLL they load.
+2. **Fingerprint it.** SHA-256 of the file. On Windows, its Authenticode signature is checked with Windows' own `WinVerifyTrust`, first in the file and then in the Windows catalogs (where most Windows files are signed). Certificates are checked against what Windows already has, without going online.
+3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). A file that changed but is still validly signed by the same publisher is shown as **updated**, and does not count as a change unless you use `--strict`, so Windows and app updates do not raise an alarm every month. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
+4. **Flag what deserves a look.** These are fixed rules, not guesses:
+   - the file is missing, not signed, or its signature does not check out;
+   - it runs from a temporary or downloads folder, or a folder anyone can write to;
+   - a service, driver or system task runs from inside a user's folder;
+   - a script host starts it (PowerShell, wscript, cscript, mshta), or it holds an encoded PowerShell command or a web address;
+   - a cron line downloads and runs a script;
+   - it uses a hiding place that is rarely legitimate (IFEO debugger, AppInit DLL, `ld.so.preload`, a changed Winlogon or BootExecute value);
+   - on Linux, it runs from a hidden or temporary folder, or any user can change the file.
+
+   A flag is a reason to check an entry, not proof of harm. No flag does not mean safe.
+
+Microsoft's own signed entries with no flags are hidden from `list` unless you add `--all`. Every check still compares them.
+
+A second run is quick: files whose size and time have not changed are not hashed or verified again.
+
+## What it does not look at
+
+- WMI event subscriptions, browser extensions, Office add-ins, COM object hijacks, shell extensions, print monitors, Winsock providers and boot sectors. Sysinternals [Autoruns](https://learn.microsoft.com/sysinternals/downloads/autoruns) covers more Windows locations; BootWatch adds a saved baseline with change reports, Linux, JSON and Markdown output, and open source.
+- Services that start on demand or by a trigger, only automatic ones.
+- Whether a signed file is harmful. A valid signature says who made a file, not that it is safe.
+- macOS startup items. The macOS build can check Linux files with `--root` and compare saved snapshots.
+- On Linux, package updates change files' hashes, and there are no signatures to tell an update from a replacement, so they show as changed.
+
+## Data and privacy
+
+BootWatch makes no network connections at all. It reads the registry, task definitions and files, and writes only its own baseline and cache in `%LOCALAPPDATA%\bootwatch` (Linux: `~/.local/state/bootwatch`), plus the files you name with `--report` or `save`. `save` replaces a file only if it is an earlier snapshot. Snapshots contain program paths, which can include user names; keep that in mind before sharing one.
+
+## Build from source
+
+```
+cargo build --release
+cargo test
+```
+
+Rust 1.89 or newer. The end-to-end tests check a made-up Linux system in a temporary folder, so they run the same on every OS and change nothing real.
+
+## Licence
+
+MIT or Apache-2.0, at your option. Made by [LAZYFROG, kindware.dev](https://kindware.dev).
