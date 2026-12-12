@@ -9,4 +9,6 @@ First release.
 - `check` saves a baseline on the first run and then shows what is new, changed or removed. Files updated by the same signer, still the same program, are shown separately and do not count unless `--strict`. Every file is hashed on every run.
 - Flags entries worth a look, by fixed rules.
 - `list`, `accept`, `save`, `diff`, `demo`, an interactive menu, `--json`, `--report` (.md or .json), `--root` for a Linux system's files under a folder.
+- Script hosts are followed to the script, unquoted paths are read the way Windows reads them, systemd units are found in systemd's own order with every drop-in, and any change to a unit's files counts.
+- A deleted baseline is reported (exit 2), and `accept` lists what it accepts.
 - Read-only, no network connections. Exit codes: 0 no changes, 2 changes, 1 error.

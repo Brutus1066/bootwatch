@@ -122,8 +122,70 @@ fn new_changed_and_removed_entries_exit_2() {
     assert_eq!(code(&bwr(&env, &["check"])), 2);
     let o = bwr(&env, &["accept"]);
     assert_eq!(code(&o), 0, "{}", text(&o));
-    assert!(text(&o).contains("3 changes"), "{}", text(&o));
+    assert!(text(&o).contains("3 changes accepted"), "{}", text(&o));
     assert_eq!(code(&bwr(&env, &["check"])), 0);
+}
+
+#[test]
+fn a_deleted_baseline_is_an_alert() {
+    let env = setup();
+    assert_eq!(code(&bwr(&env, &["check"])), 0);
+    let baseline = std::fs::read_dir(&env.data)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with("baseline-") && n.ends_with(".json")
+        })
+        .unwrap();
+    std::fs::remove_file(&baseline).unwrap();
+    let o = bwr(&env, &["check"]);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert!(text(&o).contains("BASELINE MISSING"), "{}", text(&o));
+    // the new baseline is in place afterwards
+    assert_eq!(code(&bwr(&env, &["check"])), 0);
+}
+
+#[test]
+fn a_swapped_file_with_the_same_size_and_time_is_found() {
+    let env = setup();
+    let sshd = env.root.join("usr/sbin/sshd");
+    assert_eq!(code(&bwr(&env, &["check"])), 0);
+    let time = std::fs::metadata(&sshd).unwrap().modified().unwrap();
+    std::fs::write(&sshd, "SSHD v1").unwrap(); // same length as "sshd v1"
+    std::fs::File::options()
+        .write(true)
+        .open(&sshd)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&sshd).unwrap().modified().unwrap(), time);
+    let o = bwr(&env, &["check"]);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert!(
+        text(&o).contains("the file's contents changed"),
+        "{}",
+        text(&o)
+    );
+}
+
+#[test]
+fn accept_lists_what_it_accepts() {
+    let env = setup();
+    assert_eq!(code(&bwr(&env, &["check"])), 0);
+    write(
+        &env.root,
+        "etc/cron.d/new",
+        "* * * * * root /usr/local/bin/x\n",
+    );
+    let o = bwr(&env, &["accept"]);
+    let t = text(&o);
+    assert_eq!(code(&o), 0, "{t}");
+    assert!(
+        t.contains("+ NEW") && t.contains("/usr/local/bin/x") && t.contains("1 changes accepted"),
+        "{t}"
+    );
 }
 
 #[test]

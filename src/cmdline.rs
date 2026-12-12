@@ -20,8 +20,10 @@ fn ends_runnable(s: &str) -> bool {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then(|| &s[prefix.len()..])
+    // `get` rather than slicing: the cut can fall inside a non-ASCII character.
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| s.get(prefix.len()..))
 }
 
 /// Turns the special forms into ordinary paths.
@@ -115,10 +117,23 @@ fn program(s: &str, env: &Env) -> (String, String) {
         .map(|(i, _)| i)
         .chain([s.len()])
         .collect();
+    // At each space Windows tries the text so far, adding ".exe" when it has no extension,
+    // so `C:\Program.exe` runs before `C:\Program Files\...`. The same order here shows a
+    // planted file instead of the one the entry meant.
     for &i in &cuts {
         let cand = normalize(&s[..i], &env.windir);
         if ends_runnable(&cand) && (env.exists)(&cand) {
             return (s[..i].to_string(), s[i..].trim().to_string());
+        }
+        let has_ext = cand
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|n| n.contains('.'));
+        if !has_ext
+            && (cand.contains('\\') || cand.contains('/'))
+            && (env.exists)(&format!("{cand}.exe"))
+        {
+            return (format!("{}.exe", &s[..i]), s[i..].trim().to_string());
         }
     }
     // A bare first word that is a program in the Windows folders: `regsvr32 /s x.dll`.
@@ -170,8 +185,51 @@ pub fn target(command: &str, env: &Env) -> Option<String> {
                 .find(|a| !a.starts_with('/') && !a.starts_with('-'))?;
             locate(dll, env).or(Some(path))
         }
+        // Script hosts: the script is what matters, and editing it changes no command line.
+        "powershell.exe" | "pwsh.exe" => {
+            let after_file = args
+                .iter()
+                .position(|a| matches!(a.to_ascii_lowercase().as_str(), "-file" | "-f" | "/file"))
+                .and_then(|i| args.get(i + 1));
+            let script = after_file.or_else(|| {
+                args.iter()
+                    .find(|a| a.to_ascii_lowercase().ends_with(".ps1"))
+            });
+            Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
+        }
+        "wscript.exe" | "cscript.exe" => {
+            let script = args.iter().find(|a| !a.starts_with('/'));
+            Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
+        }
+        "mshta.exe" => {
+            let script = args.first().filter(|a| {
+                !a.contains("://")
+                    && !a.to_ascii_lowercase().starts_with("javascript:")
+                    && !a.to_ascii_lowercase().starts_with("vbscript:")
+            });
+            Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
+        }
+        "cmd.exe" => {
+            let script = args
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))
+                .and_then(|i| args.get(i + 1))
+                .filter(|a| {
+                    let l = a.to_ascii_lowercase();
+                    l.ends_with(".bat") || l.ends_with(".cmd")
+                });
+            Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
+        }
         _ => Some(path),
     }
+}
+
+/// A script named on a command line, when it has a full path (a bare name depends on the
+/// working folder, which a startup entry does not record).
+fn script_path(s: &str, env: &Env) -> Option<String> {
+    let s = normalize(s.trim_matches('"'), &env.windir);
+    let full = s.len() > 2 && (s.as_bytes()[1] == b':' || s.starts_with("\\\\"));
+    full.then_some(s)
 }
 
 #[cfg(test)]
@@ -277,6 +335,61 @@ mod tests {
         assert_eq!(
             t(r"regsvr32 /s /n /i:x C:\Users\me\AppData\Roaming\evil.dll").unwrap(),
             r"C:\Users\me\AppData\Roaming\evil.dll"
+        );
+    }
+
+    #[test]
+    fn non_ascii_paths_do_not_crash() {
+        let t = with(&[r"C:\Users\Joé\x.exe", r"C:\Users\山田\y.exe"]);
+        assert_eq!(t(r"C:\Users\Joé\x.exe -a").unwrap(), r"C:\Users\Joé\x.exe");
+        assert_eq!(t(r"C:\Users\山田\y.exe").unwrap(), r"C:\Users\山田\y.exe");
+        assert_eq!(normalize("é", r"C:\Windows"), "é");
+        assert_eq!(normalize(r"\??\é", r"C:\Windows"), "é");
+    }
+
+    #[test]
+    fn a_planted_program_on_an_unquoted_path_is_found() {
+        // Windows would run C:\Program.exe for this unquoted path.
+        let t = with(&[r"C:\Program Files\App Dir\app.exe", r"C:\Program.exe"]);
+        assert_eq!(
+            t(r"C:\Program Files\App Dir\app.exe -x").unwrap(),
+            r"C:\Program.exe"
+        );
+        // quoted, it is not
+        assert_eq!(
+            t(r#""C:\Program Files\App Dir\app.exe" -x"#).unwrap(),
+            r"C:\Program Files\App Dir\app.exe"
+        );
+    }
+
+    #[test]
+    fn script_hosts_point_to_the_script() {
+        let t = with(&[
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\wscript.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ]);
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(
+            t(&format!(r#"{ps} -NoProfile -File "C:\Users\me\run.ps1""#)).unwrap(),
+            r"C:\Users\me\run.ps1"
+        );
+        assert_eq!(
+            t(&format!(r"{ps} -ep bypass C:\x\a.ps1")).unwrap(),
+            r"C:\x\a.ps1"
+        );
+        // an inline command has no script file: the host is kept
+        assert_eq!(t(&format!(r"{ps} -enc SQBFAFgA")).unwrap(), ps);
+        assert_eq!(t(r"wscript.exe //B C:\x\s.vbs").unwrap(), r"C:\x\s.vbs");
+        assert_eq!(t(r"cmd.exe /c C:\x\go.bat arg").unwrap(), r"C:\x\go.bat");
+        assert_eq!(
+            t(r"cmd.exe /c echo hi").unwrap(),
+            r"C:\Windows\System32\cmd.exe"
+        );
+        // a bare script name depends on the working folder: the host is kept
+        assert_eq!(
+            t(r"wscript.exe s.vbs").unwrap(),
+            r"C:\Windows\System32\wscript.exe"
         );
     }
 

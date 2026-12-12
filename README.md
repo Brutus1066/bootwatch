@@ -46,7 +46,9 @@ bootwatch demo             # example with a made-up computer, offline
 | `--baseline FILE` | use this baseline file instead of the usual one |
 | `--data-dir DIR` | where baselines are kept (also `BOOTWATCH_DATA`) |
 
-Exit codes: `0` no changes (or the first baseline was saved), `2` changes, `1` error.
+Exit codes: `0` no changes (or the first baseline was saved), `2` changes, `1` error. A baseline that was deleted or moved also gives `2`, with "baseline missing", instead of being silently replaced.
+
+`accept` lists every change it accepts before saving. In the menu it asks first, and saves exactly the state it showed you.
 
 Run it from an administrator terminal on Windows, or with `sudo` on Linux, to see everything: as a normal user a few places cannot be read, and BootWatch lists them under "could not be read" rather than skipping them silently. Use the same rights each time, because the baseline is compared with what the current rights can see.
 
@@ -56,23 +58,25 @@ A weekly scheduled check: `bootwatch check --report C:\reports\bootwatch.md`. Ex
 
 | Windows | Linux |
 |---|---|
-| Run and RunOnce keys (machine, 32-bit and user), policy Run keys, with Task Manager's on/off state | systemd units enabled in `.wants` and `.requires` folders, system and user, with drop-in files that replace `ExecStart`, and the services that timers, sockets and paths start |
+| Run and RunOnce keys (machine, 32-bit and user), policy Run keys, with Task Manager's on/off state | systemd units enabled in `.wants` and `.requires` folders (the administrator's and the ones packages ship, system and user), found by name in systemd's own order, with every drop-in, and the services that timers, sockets and paths start. Any change to a unit's files counts, not just `ExecStart` |
 | Startup folders (user and all users), shortcuts resolved to their target | cron: `/etc/crontab`, `cron.d`, the hourly, daily, weekly and monthly folders, user crontabs |
 | Services and drivers that start at boot, at system start or automatically, with the DLL of shared-process services | Desktop autostart files (`/etc/xdg/autostart`, `~/.config/autostart`) |
 | Scheduled tasks, hidden ones included: program actions and COM handlers, triggers, account | init.d scripts linked into runlevels 2, 3 and 5, `rc.local` |
 | Winlogon Shell, Userinit, Taskman and AppSetup; BootExecute | `/etc/ld.so.preload` |
-| Image File Execution Options debuggers and SilentProcessExit monitors | Shell startup files: `/etc/profile`, `profile.d`, bashrc, zshrc, fish, in every readable home folder |
+| Image File Execution Options debuggers and SilentProcessExit monitors | Shell startup files: `/etc/profile`, `profile.d`, bashrc, zshrc, fish, in every readable home folder (from `/home`, `/root` and `/etc/passwd`) |
 | AppInit_DLLs, Active Setup, LSA authentication, notification and security packages | |
 
 ## How it decides
 
-1. **Find the file.** Startup entries hold command lines, not paths. BootWatch reads them the way Windows does: quoted and unquoted paths with spaces, `%windir%`-style variables, `\SystemRoot\` and `\??\` driver paths, bare names looked up in the Windows folders, and for `rundll32` and `regsvr32` the DLL they load.
+1. **Find the file.** Startup entries hold command lines, not paths. BootWatch reads them the way Windows does: quoted and unquoted paths with spaces, `%windir%`-style variables, `\SystemRoot\` and `\??\` driver paths, bare names looked up in the Windows folders, and for `rundll32` and `regsvr32` the DLL they load. For a script host (PowerShell `-File`, wscript, cscript, mshta, `cmd /c x.bat`, and on Linux `python3 /opt/x.py` and the like) the script is the file, because editing a script changes no command line. An unquoted path with spaces is read the way Windows reads it, so a program planted at `C:\Program.exe` is the file it shows.
 2. **Fingerprint it.** SHA-256 of the file. On Windows, its Authenticode signature is checked with Windows' own `WinVerifyTrust`, first in the file and then in the Windows catalogs (where most Windows files are signed). Certificates are checked against what Windows already has, without going online.
 3. **Compare with the baseline.** An entry is new, removed or changed (its command, settings, file, contents or signer). A file that changed but is still validly signed by the same publisher, and is still the same program (the name in its version information did not change), is shown as **updated**. Updates do not count as changes unless you use `--strict`, so Windows and app updates do not raise an alarm every month, while a file swapped for a different program by the same publisher still does. Some Windows tasks are renewed under a new name with a fresh GUID; GUIDs and long numbers in names are ignored when matching, but what the entry runs is still compared in full.
 4. **Flag what deserves a look.** These are fixed rules, not guesses:
    - the file is missing, not signed, or its signature does not check out;
    - it runs from a temporary or downloads folder, or a folder anyone can write to;
    - a service, driver or system task runs from inside a user's folder;
+   - a machine-wide entry has an unquoted path with spaces;
+   - the file could not be read or hashed;
    - a script host starts it (PowerShell, wscript, cscript, mshta), or it holds an encoded PowerShell command or a web address;
    - a cron line downloads and runs a script;
    - it uses a hiding place that is rarely legitimate (IFEO debugger, AppInit DLL, `ld.so.preload`, a changed Winlogon or BootExecute value);
@@ -90,7 +94,10 @@ Every file is hashed on every run, because a file's size and time are easy to fa
 - Services that start on demand or by a trigger, only automatic ones.
 - Whether a signed file is harmful. A valid signature says who made a file, not that it is safe.
 - macOS startup items. The macOS build can check Linux files with `--root` and compare saved snapshots.
-- On Linux, package updates change files' hashes, and there are no signatures to tell an update from a replacement, so they show as changed.
+- On Linux, package updates change files' hashes, and there are no signatures to tell an update from a replacement, so they show as changed. A permission change (`chmod +x`) is shown too.
+- Other users' registry settings (only the current user's HKCU is read), logon scripts, AppCertDLLs, print monitors and time providers; on Linux anacron, `at` jobs, udev rules, PAM modules and `.xinitrc`. DLL sideloading is not detected.
+- When an entry runs several programs (Userinit with a list, several `ExecStart` lines), the file followed is the first one; the full command is still compared.
+- The baseline is a plain file: someone with rights to change startup entries can also change it. Keep a copy elsewhere (`bootwatch save`) if that matters.
 
 ## Data and privacy
 

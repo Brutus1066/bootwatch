@@ -221,9 +221,16 @@ fn check_report_name(out: &OutputArgs) -> Result<(), String> {
 }
 
 /// Shows the result of a comparison, or of a first run (`d` is None), and returns the exit code.
-fn show(s: &Snapshot, d: Option<&Diff>, out: &OutputArgs, subtitle: &str) -> Result<i32, String> {
+fn show(
+    s: &Snapshot,
+    d: Option<&Diff>,
+    out: &OutputArgs,
+    subtitle: &str,
+    missing: bool,
+) -> Result<i32, String> {
     let v = match d {
         Some(d) => report::verdict(d, out.strict),
+        None if missing => Verdict::BaselineMissing,
         None => Verdict::BaselineSaved,
     };
     if out.json {
@@ -237,50 +244,51 @@ fn show(s: &Snapshot, d: Option<&Diff>, out: &OutputArgs, subtitle: &str) -> Res
         report::flagged(s, d, out.all);
         match d {
             Some(d) => report::changes(d, out.strict, out.all),
-            None => report::baseline_saved(s),
+            None => report::baseline_saved(s, v),
         }
     }
+    let mut code = v.exit_code();
     if let Some(p) = &out.report {
-        write_report(p, s, d, v)?;
-        if !out.json {
-            let shown = std::path::absolute(p).unwrap_or_else(|_| p.clone());
-            anstream::println!("  Report saved to {}", shown.display());
+        match write_report(p, s, d, v) {
+            Ok(()) if !out.json => {
+                let shown = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                anstream::println!("  Report saved to {}", shown.display());
+            }
+            Ok(()) => {}
+            // The check's own answer still counts: changes stay 2, otherwise 1.
+            Err(e) => {
+                anstream::eprintln!("error: {e}");
+                code = code.max(1);
+            }
         }
     }
     if !out.json {
         println!();
     }
-    Ok(v.exit_code())
+    Ok(code)
 }
 
 fn check(c: CheckArgs) -> Result<i32, String> {
     check_report_name(&c.out)?;
     let st = store_of(&c.scope)?;
     let path = baseline_path(&c.scope, &st);
-    let baseline = if path.exists() {
-        Some(store::read(&path)?)
-    } else {
-        None
-    };
+    let baseline = store::read_optional(&path)?;
+    // The usual baseline was saved before but is gone: it was removed.
+    let custom = c.scope.baseline.is_some();
+    let ran_before = !custom && st.marker_path().exists();
     let snap = take(&c.scope, Some(&st))?;
+    let subtitle = "what starts automatically, and what changed";
     match baseline {
         Some(b) => {
             let d = assess::diff(&b, &snap);
-            show(
-                &snap,
-                Some(&d),
-                &c.out,
-                "what starts automatically, and what changed",
-            )
+            show(&snap, Some(&d), &c.out, subtitle, false)
         }
         None => {
             store::write_atomic(&path, &snap)?;
-            show(
-                &snap,
-                None,
-                &c.out,
-                "what starts automatically, and what changed",
-            )
+            if !custom {
+                st.mark();
+            }
+            show(&snap, None, &c.out, subtitle, ran_before)
         }
     }
 }
@@ -322,30 +330,53 @@ fn list(s: ScopeArgs, json: bool, all: bool) -> Result<i32, String> {
     Ok(0)
 }
 
-fn accept(s: ScopeArgs) -> Result<i32, String> {
+/// Takes a snapshot, lists what changed since the baseline, and, if `confirm` agrees,
+/// saves exactly that snapshot (not a new one) as the baseline.
+fn accept_with(s: ScopeArgs, confirm: &dyn Fn() -> Option<bool>) -> Result<i32, String> {
     let st = store_of(&s)?;
     let path = baseline_path(&s, &st);
-    let old = if path.exists() {
-        store::read(&path).ok()
-    } else {
-        None
+    let old = match store::read_optional(&path) {
+        Ok(o) => o,
+        Err(e) => {
+            println!("  note: the old baseline cannot be read ({e}); it will be replaced");
+            None
+        }
     };
     let snap = take(&s, Some(&st))?;
-    store::write_atomic(&path, &snap)?;
-    match old {
-        Some(o) => {
-            let d = assess::diff(&o, &snap);
-            println!(
-                "  Baseline updated: {} entries, {} changes since {} accepted.",
-                snap.entries.len(),
-                d.changes.len(),
-                report::when(&o.collected_at)
-            );
+    let d = old.as_ref().map(|o| assess::diff(o, &snap));
+    match &d {
+        Some(d) => report::accepting(d),
+        None => println!(
+            "  No baseline yet: all {} entries will be recorded.",
+            snap.entries.len()
+        ),
+    }
+    match confirm() {
+        None => return Ok(0),
+        Some(false) => {
+            println!("  Not accepted.");
+            return Ok(0);
         }
+        Some(true) => {}
+    }
+    store::write_atomic(&path, &snap)?;
+    if s.baseline.is_none() {
+        st.mark();
+    }
+    match d {
+        Some(d) => println!(
+            "  Baseline updated: {} entries, {} changes accepted.",
+            snap.entries.len(),
+            d.changes.len()
+        ),
         None => println!("  Baseline saved: {} entries.", snap.entries.len()),
     }
     println!("  {}", path.display());
     Ok(0)
+}
+
+fn accept(s: ScopeArgs) -> Result<i32, String> {
+    accept_with(s, &|| Some(true))
 }
 
 fn save(file: &Path, s: ScopeArgs) -> Result<i32, String> {
@@ -372,12 +403,12 @@ fn diff_files(old: &Path, new: &Path, out: OutputArgs) -> Result<i32, String> {
     let a = store::read(old)?;
     let b = store::read(new)?;
     let d = assess::diff(&a, &b);
-    show(&b, Some(&d), &out, "comparing two snapshots")
+    show(&b, Some(&d), &out, "comparing two snapshots", false)
 }
 
 fn demo(out: OutputArgs) -> Result<i32, String> {
     check_report_name(&out)?;
     let (a, b) = bootwatch::demo::snapshots();
     let d = assess::diff(&a, &b);
-    show(&b, Some(&d), &out, "demo with a made-up computer")
+    show(&b, Some(&d), &out, "demo with a made-up computer", false)
 }

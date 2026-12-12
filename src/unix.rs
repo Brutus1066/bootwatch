@@ -72,29 +72,63 @@ const PATH_DIRS: [&str; 6] = [
 
 impl Linux<'_> {
     fn file(&mut self, rel: &str) -> crate::model::FileInfo {
-        let p = self.root.join(rel.trim_start_matches('/'));
+        let p = self.root.join(resolve(&self.root, rel));
         inspect(&p, &shown(rel), self.cache, false)
+    }
+
+    /// Looks up a bare program name in the usual folders.
+    fn on_path(&self, name: &str) -> Option<String> {
+        PATH_DIRS
+            .iter()
+            .map(|d| format!("{d}/{name}"))
+            .find(|rel| self.root.join(rel).exists())
+            .map(|rel| shown(&rel))
     }
 
     /// The program a shell-style command starts: the first word, without systemd's
     /// prefixes or `VAR=value` settings, looked up in the usual folders when it has no path.
+    /// For an interpreter given a script (`python3 /opt/a.py`, `bash /x.sh`, `env x`), the
+    /// script is the target: editing it changes nothing else.
     fn program(&self, command: &str) -> Option<String> {
-        let first = command
-            .split_whitespace()
-            .map(|w| w.trim_start_matches(['-', '@', '+', '!', ':']))
-            .find(|w| !w.is_empty() && !(w.contains('=') && !w.starts_with('/')))?;
-        let first = first.trim_matches(['"', '\'']);
-        if first.starts_with('/') {
-            return Some(first.to_string());
+        let words = split_words(command);
+        let mut i = words.iter().position(|w| {
+            let w = w.trim_start_matches(['-', '@', '+', '!', ':']);
+            !w.is_empty() && !(w.contains('=') && !w.starts_with('/'))
+        })?;
+        let mut first = words[i]
+            .trim_start_matches(['-', '@', '+', '!', ':'])
+            .to_string();
+        // env [VAR=x] [-opts] program
+        if first.rsplit('/').next() == Some("env") {
+            i = (i + 1..words.len())
+                .find(|&k| !words[k].starts_with('-') && !words[k].contains('='))?;
+            first = words[i].clone();
         }
-        if first.contains('/') || first.starts_with('$') {
+        let path = if first.starts_with('/') {
+            first.clone()
+        } else if first.contains('/') || first.starts_with('$') {
             return None;
+        } else {
+            self.on_path(&first)?
+        };
+        let name = path.rsplit('/').next().unwrap_or("");
+        let interpreter = matches!(
+            name,
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "perl" | "ruby" | "node" | "php"
+        ) || name.starts_with("python");
+        if interpreter {
+            let rest = &words[i + 1..];
+            // `sh -c '...'` runs inline code: the interpreter is all there is.
+            if !rest.iter().any(|w| w == "-c" || w == "-e" || w == "-m")
+                && let Some(script) = rest
+                    .iter()
+                    .find(|w| !w.starts_with('-'))
+                    .filter(|w| w.starts_with('/'))
+            {
+                return Some(script.clone());
+            }
         }
-        PATH_DIRS
-            .iter()
-            .map(|d| format!("{d}/{first}"))
-            .find(|rel| self.root.join(rel).exists())
-            .map(|rel| shown(&rel))
+        Some(path)
     }
 
     fn add(
@@ -108,7 +142,7 @@ impl Linux<'_> {
         // A shell expression (cron runs its lines through sh) runs several programs: the
         // first one says little, so the line itself is the record.
         let shell = kind == Kind::Cron
-            && ["&&", "||", ";", "|", "`", "$("]
+            && ["&", "|", ";", "`", "$(", ">", "<"]
                 .iter()
                 .any(|op| command.contains(op));
         let file = if shell {
@@ -123,6 +157,7 @@ impl Linux<'_> {
             command,
             detail,
             file,
+            definition: None,
         });
     }
 
@@ -136,6 +171,7 @@ impl Linux<'_> {
             command: shown(rel),
             detail,
             file,
+            definition: None,
         });
     }
 
@@ -148,6 +184,24 @@ impl Linux<'_> {
             .collect();
         if self.root.join("root").is_dir() {
             v.push("root".into());
+        }
+        // Accounts with a login shell whose home is elsewhere (/srv/app, /var/lib/x).
+        if let Ok(passwd) = std::fs::read_to_string(self.root.join("etc/passwd")) {
+            for line in passwd.lines() {
+                let f: Vec<&str> = line.split(':').collect();
+                if f.len() < 7
+                    || f[6].ends_with("nologin")
+                    || f[6].ends_with("false")
+                    || f[6].ends_with("sync")
+                {
+                    continue;
+                }
+                let home = f[5].trim_matches('/');
+                if !home.is_empty() && !v.iter().any(|h| h == home) && self.root.join(home).is_dir()
+                {
+                    v.push(home.to_string());
+                }
+            }
         }
         v.retain(|h| match std::fs::read_dir(self.root.join(h)) {
             Ok(_) => true,
@@ -174,67 +228,124 @@ impl Linux<'_> {
     // ---- systemd ----
 
     fn unit_dirs(user: Option<&str>) -> Vec<String> {
+        // In systemd's order: the first one holding a unit wins.
         match user {
-            None => vec![
-                "etc/systemd/system".into(),
-                "run/systemd/system".into(),
-                "usr/lib/systemd/system".into(),
-                "lib/systemd/system".into(),
-            ],
+            None => [
+                "etc/systemd/system.control",
+                "run/systemd/system.control",
+                "etc/systemd/system",
+                "run/systemd/system",
+                "usr/local/lib/systemd/system",
+                "usr/lib/systemd/system",
+                "lib/systemd/system",
+            ]
+            .map(String::from)
+            .to_vec(),
             Some(home) => vec![
                 format!("{home}/.config/systemd/user"),
                 "etc/systemd/user".into(),
+                "usr/local/lib/systemd/user".into(),
                 "usr/lib/systemd/user".into(),
                 "lib/systemd/user".into(),
             ],
         }
     }
 
-    /// The `ExecStart=` lines in effect for a unit: from its file, then its drop-ins in
-    /// order. An empty `ExecStart=` clears the ones before it, as systemd does.
-    fn exec_start(
+    /// The files that define a unit: its unit file, then its drop-ins in the order systemd
+    /// applies them. `None` when the unit is masked (linked to /dev/null).
+    fn unit_files(
         &mut self,
         unit: &str,
         dirs: &[String],
-        link: Option<&str>,
         entry: Option<&str>,
-    ) -> (Vec<String>, Vec<String>) {
-        let template = unit
-            .split_once('@')
-            .map(|(a, b)| format!("{a}@{}", b.split_once('.').map_or(b, |(_, t)| t)));
-        let template = template.map(|t| t.replacen('@', "@.", 1));
-        let mut files: Vec<String> = Vec::new();
-        if let Some(l) = link.filter(|l| l.starts_with('/')) {
-            files.push(l.trim_start_matches('/').to_string());
-        } else if let Some(dir) = dirs.iter().find(|d| self.root.join(d).join(unit).is_file()) {
-            files.push(format!("{dir}/{unit}"));
-        } else if let Some(t) = &template
-            && let Some(dir) = dirs.iter().find(|d| self.root.join(d).join(t).is_file())
-        {
-            files.push(format!("{dir}/{t}"));
-        } else if let Some(e) = entry.filter(|e| self.root.join(e).is_file()) {
-            // A plain file in the .wants folder rather than a link to a unit.
-            files.push(e.to_string());
+    ) -> Option<Vec<String>> {
+        let (stem, ext) = unit.rsplit_once('.').unwrap_or((unit, ""));
+        // foo@a.b.service -> foo@.service
+        let template = stem.split_once('@').map(|(a, _)| format!("{a}@.{ext}"));
+        let mut main = None;
+        // By name first, as systemd does: a unit in /etc replaces the vendor one even when
+        // the .wants link still points at the vendor file.
+        for d in dirs {
+            let rel = format!("{d}/{unit}");
+            if std::fs::symlink_metadata(self.root.join(&rel)).is_err() {
+                continue;
+            }
+            let r = resolve(&self.root, &rel);
+            if r == "dev/null" {
+                return None;
+            }
+            if self.root.join(&r).is_file() {
+                main = Some(r);
+                break;
+            }
         }
+        // Then what the .wants entry points to (an alias, or a plain file put there).
+        if main.is_none()
+            && let Some(e) = entry
+        {
+            let r = resolve(&self.root, e);
+            if r == "dev/null" {
+                return None;
+            }
+            if self.root.join(&r).is_file() {
+                main = Some(r);
+            }
+        }
+        if main.is_none()
+            && let Some(t) = &template
+        {
+            main = dirs
+                .iter()
+                .map(|d| format!("{d}/{t}"))
+                .find(|rel| self.root.join(resolve(&self.root, rel)).is_file())
+                .map(|rel| resolve(&self.root, &rel));
+        }
+        // Drop-in folders, general to specific: service.d, a-.service.d, a-b-.service.d,
+        // foo@.service.d, then the unit's own.
+        let mut names = vec![format!("{ext}.d")];
+        let base = stem.split('@').next().unwrap_or(stem);
+        let parts: Vec<&str> = base.split('-').collect();
+        for n in 1..parts.len() {
+            names.push(format!("{}-.{ext}.d", parts[..n].join("-")));
+        }
+        if let Some(t) = &template {
+            names.push(format!("{t}.d"));
+        }
+        names.push(format!("{unit}.d"));
         let mut dropins: Vec<(String, String)> = Vec::new();
-        for d in dirs.iter().rev() {
-            let rel = format!("{d}/{unit}.d");
-            for (name, _) in list(&self.root.join(&rel), &rel, &mut self.gaps) {
-                if name.ends_with(".conf") {
-                    dropins.retain(|(n, _)| *n != name);
-                    dropins.push((name.clone(), format!("{rel}/{name}")));
+        for name in &names {
+            for d in dirs.iter().rev() {
+                let rel = format!("{d}/{name}");
+                for (file, _) in list(&self.root.join(&rel), &rel, &mut self.gaps) {
+                    if file.ends_with(".conf") {
+                        dropins.retain(|(n, _)| *n != file);
+                        dropins.push((file.clone(), format!("{rel}/{file}")));
+                    }
                 }
             }
         }
         dropins.sort();
+        let mut files: Vec<String> = main.into_iter().collect();
         files.extend(dropins.into_iter().map(|(_, p)| p));
+        Some(files.iter().map(|f| shown(f)).collect())
+    }
+
+    /// The `ExecStart=` lines in effect, from the [Service] sections of the files in order.
+    /// An empty `ExecStart=` clears the ones before it, as systemd does.
+    fn exec_start(&mut self, files: &[String]) -> Vec<String> {
         let mut exec = Vec::new();
-        for f in &files {
-            let Some(text) = read(&self.root.join(f), f, &mut self.gaps) else {
+        for f in files {
+            let rel = f.trim_start_matches('/');
+            let Some(text) = read(&self.root.join(rel), rel, &mut self.gaps) else {
                 continue;
             };
+            let mut section = String::new();
             for line in text.lines().map(str::trim) {
-                if let Some(v) = line.strip_prefix("ExecStart=") {
+                if line.starts_with('[') {
+                    section = line.to_string();
+                } else if section == "[Service]"
+                    && let Some(v) = line.strip_prefix("ExecStart=")
+                {
                     if v.trim().is_empty() {
                         exec.clear();
                     } else {
@@ -243,10 +354,27 @@ impl Linux<'_> {
                 }
             }
         }
-        (exec, files.iter().map(|f| shown(f)).collect())
+        exec
     }
 
-    /// The last value of `key=` in a unit's files (shown paths, as `exec_start` returns them).
+    /// A fingerprint of every line of the given files, so that any change in a unit or
+    /// its drop-ins (ExecStartPre, User, Environment, a schedule) is noticed.
+    fn definition(&self, files: &[String]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if files.is_empty() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        for f in files {
+            h.update(f.as_bytes());
+            h.update([0]);
+            h.update(std::fs::read(self.root.join(f.trim_start_matches('/'))).unwrap_or_default());
+            h.update([0]);
+        }
+        Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The last value of `key=` in a unit's files (shown paths, as `unit_files` returns them).
     fn setting(&mut self, files: &[String], key: &str) -> Option<String> {
         let mut found = None;
         let prefix = format!("{key}=");
@@ -265,20 +393,36 @@ impl Linux<'_> {
     }
 
     fn systemd(&mut self) {
-        let mut scopes: Vec<(Option<String>, String)> = vec![
-            (None, "etc/systemd/system".into()),
-            (None, "etc/systemd/user".into()),
-        ];
+        // Folders whose *.wants and *.requires folders enable units: the administrator's,
+        // and the ones packages ship.
+        let mut scopes: Vec<(Option<String>, String)> = Vec::new();
+        for base in [
+            "etc/systemd/system",
+            "run/systemd/system",
+            "usr/local/lib/systemd/system",
+            "usr/lib/systemd/system",
+            "lib/systemd/system",
+        ] {
+            scopes.push((None, base.into()));
+        }
+        for base in [
+            "etc/systemd/user",
+            "usr/local/lib/systemd/user",
+            "usr/lib/systemd/user",
+            "lib/systemd/user",
+        ] {
+            scopes.push((Some("-".into()), base.into()));
+        }
         for h in self.homes() {
             scopes.push((Some(h.clone()), format!("{h}/.config/systemd/user")));
         }
+        // /lib is often a link to /usr/lib: read each real folder once.
+        let mut seen = std::collections::HashSet::new();
         for (home, base) in scopes {
-            let user_scope = home.is_some() || base.ends_with("/user");
-            let dirs = if user_scope {
-                Self::unit_dirs(Some(home.as_deref().unwrap_or("-")))
-            } else {
-                Self::unit_dirs(None)
-            };
+            if !seen.insert(resolve(&self.root, &base)) {
+                continue;
+            }
+            let dirs = Self::unit_dirs(home.as_deref());
             for (wants, wpath) in list(&self.root.join(&base), &base, &mut self.gaps) {
                 let Some(target) = wants
                     .strip_suffix(".wants")
@@ -290,24 +434,17 @@ impl Linux<'_> {
                     continue;
                 }
                 let rel = format!("{base}/{wants}");
-                for (unit, upath) in list(&wpath, &rel, &mut self.gaps) {
-                    let link = std::fs::read_link(&upath)
-                        .ok()
-                        .map(|l| l.to_string_lossy().into_owned());
-                    if link.as_deref() == Some("/dev/null") {
-                        continue; // masked: it does not start
-                    }
+                for (unit, _) in list(&wpath, &rel, &mut self.gaps) {
                     let entry_rel = format!("{rel}/{unit}");
-                    let (exec, files) =
-                        self.exec_start(&unit, &dirs, link.as_deref(), Some(&entry_rel));
+                    let Some(files) = self.unit_files(&unit, &dirs, Some(&entry_rel)) else {
+                        continue; // masked: it does not start
+                    };
                     let mut detail = format!("enabled for {target}");
                     if files.len() > 1 {
                         detail.push_str(&format!("; changed by {}", files[1..].join(", ")));
                     }
-                    let (ext, base) = unit
-                        .rsplit_once('.')
-                        .map(|(b, e)| (e, b))
-                        .unwrap_or(("", unit.as_str()));
+                    let mut defined_by = files.clone();
+                    let (stem, ext) = unit.rsplit_once('.').unwrap_or((unit.as_str(), ""));
                     let command = match ext {
                         "timer" | "socket" | "path" => {
                             // These start a service: the one named by Unit= (Service= for
@@ -320,12 +457,14 @@ impl Linux<'_> {
                                     .is_some_and(|a| a == "yes" || a == "true");
                             let service = self.setting(&files, key).unwrap_or_else(|| {
                                 if accept {
-                                    format!("{base}@.service")
+                                    format!("{stem}@.service")
                                 } else {
-                                    format!("{base}.service")
+                                    format!("{stem}.service")
                                 }
                             });
-                            let (e, _) = self.exec_start(&service, &dirs, None, None);
+                            let sfiles = self.unit_files(&service, &dirs, None).unwrap_or_default();
+                            let e = self.exec_start(&sfiles);
+                            defined_by.extend(sfiles);
                             let why = match ext {
                                 "timer" => "on its schedule",
                                 "socket" => "when its socket is used",
@@ -343,14 +482,24 @@ impl Linux<'_> {
                                 .or_else(|| self.setting(&files, "What"))
                                 .unwrap_or_else(|| "a file system".into())
                         ),
-                        _ => exec.join(" ; "),
+                        _ => self.exec_start(&files).join(" ; "),
                     };
                     let command = if command.is_empty() {
                         "(no ExecStart found)".to_string()
                     } else {
                         command
                     };
-                    self.add(Kind::Systemd, shown(&rel), unit, command, Some(detail));
+                    let definition = self.definition(&defined_by);
+                    self.add(
+                        Kind::Systemd,
+                        shown(&rel),
+                        unit.clone(),
+                        command,
+                        Some(detail),
+                    );
+                    if let Some(last) = self.entries.last_mut() {
+                        last.definition = definition;
+                    }
                 }
             }
         }
@@ -482,7 +631,18 @@ impl Linux<'_> {
             "etc/ld.so.preload",
             &mut self.gaps,
         ) {
-            for lib in text.split_whitespace().filter(|l| !l.starts_with('#')) {
+            // One library per word; ':' also separates; '#' starts a comment.
+            let libs: Vec<String> = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap_or(""))
+                .flat_map(|l| {
+                    l.split([' ', '\t', ':'])
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|l| !l.is_empty())
+                .collect();
+            for lib in libs.iter().map(String::as_str) {
                 let file = Some(self.file(lib));
                 self.entries.push(Entry {
                     kind: Kind::Preload,
@@ -491,6 +651,7 @@ impl Linux<'_> {
                     command: lib.to_string(),
                     detail: Some("loaded into every program that starts".into()),
                     file,
+                    definition: None,
                 });
             }
         }
@@ -520,6 +681,7 @@ impl Linux<'_> {
                     command: script,
                     detail: Some(format!("starts in runlevel {level}")),
                     file,
+                    definition: None,
                 });
             }
         }
@@ -575,6 +737,80 @@ impl Linux<'_> {
             }
         }
     }
+}
+
+/// Splits a command line into words, keeping quoted parts together.
+fn split_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut any = false;
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            (_, c) => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+/// Follows symbolic links inside `root`, so that an absolute link target such as
+/// `/usr/lib/x` means `root/usr/lib/x` and never a file of the computer running BootWatch.
+/// Returns the path relative to `root`, without a leading slash.
+pub fn resolve(root: &Path, rel: &str) -> String {
+    let mut todo: Vec<String> = rel
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .rev()
+        .map(String::from)
+        .collect();
+    let mut cur: Vec<String> = Vec::new();
+    let mut hops = 0;
+    while let Some(part) = todo.pop() {
+        match part.as_str() {
+            "." => continue,
+            ".." => {
+                cur.pop();
+                continue;
+            }
+            _ => cur.push(part),
+        }
+        let here = root.join(cur.join("/"));
+        if let Ok(target) = std::fs::read_link(&here) {
+            hops += 1;
+            if hops > 40 {
+                break; // a loop of links
+            }
+            cur.pop();
+            let t = target.to_string_lossy().replace('\\', "/");
+            if t.starts_with('/') {
+                cur.clear();
+            }
+            todo.extend(
+                t.split('/')
+                    .filter(|p| !p.is_empty())
+                    .rev()
+                    .map(String::from),
+            );
+        }
+    }
+    cur.join("/")
 }
 
 /// `/etc/rc3.d/../init.d/x` -> `/etc/init.d/x`.
@@ -867,6 +1103,152 @@ pub mod tests {
             "a shell expression has no single file"
         );
         assert_eq!(crons[1].file.as_ref().unwrap().path, "/usr/bin/clean");
+    }
+
+    #[test]
+    fn interpreters_quotes_and_preload_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "usr/bin/python3", "py");
+        write(root, "usr/bin/env", "env");
+        write(root, "opt/app/run.py", "print(1)");
+        write(root, "opt/my app/bin", "x");
+        write(
+            root,
+            "etc/cron.d/a",
+            "* * * * * root /usr/bin/python3 -u /opt/app/run.py\n* * * * * root env FOO=1 python3 /opt/app/run.py\n* * * * * root \"/opt/my app/bin\" --x\n* * * * * root python3 -c 'print(1)'\n",
+        );
+        write(
+            root,
+            "etc/ld.so.preload",
+            "# a comment /not/this.so\n/lib/a.so:/lib/b.so /lib/c.so # trailing /nor/this.so\n",
+        );
+        let mut cache = Cache::default();
+        let (entries, _) = collect(root, &mut cache);
+        let crons: Vec<Option<&str>> = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Cron)
+            .map(|e| e.file.as_ref().map(|f| f.path.as_str()))
+            .collect();
+        assert_eq!(
+            crons,
+            [
+                Some("/opt/app/run.py"),
+                Some("/opt/app/run.py"),
+                Some("/opt/my app/bin"),
+                Some("/usr/bin/python3")
+            ]
+        );
+        let libs: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Preload)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(libs, ["/lib/a.so", "/lib/b.so", "/lib/c.so"]);
+    }
+
+    #[test]
+    fn drop_ins_from_every_place_and_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "usr/lib/systemd/system/my-web-app.service",
+            "[Service]\nExecStart=/usr/bin/app\n",
+        );
+        write(
+            root,
+            "etc/systemd/system/multi-user.target.wants/my-web-app.service",
+            "[Service]\nExecStart=/usr/bin/app\n",
+        );
+        write(
+            root,
+            "etc/systemd/system/my-.service.d/10-x.conf",
+            "[Service]\nExecStartPre=/tmp/pre\n",
+        );
+        write(
+            root,
+            "usr/lib/systemd/system/service.d/20-y.conf",
+            "[Unit]\nExecStart=/not/a/service/line\n",
+        );
+        let mut cache = Cache::default();
+        let (e1, _) = collect(root, &mut cache);
+        let unit = e1.iter().find(|e| e.name == "my-web-app.service").unwrap();
+        assert_eq!(
+            unit.command, "/usr/bin/app",
+            "ExecStart outside [Service] is ignored"
+        );
+        let d = unit.detail.as_deref().unwrap();
+        assert!(
+            d.contains("my-.service.d/10-x.conf") && d.contains("service.d/20-y.conf"),
+            "{d}"
+        );
+        // editing a line that is not ExecStart still changes the definition
+        write(
+            root,
+            "etc/systemd/system/my-.service.d/10-x.conf",
+            "[Service]\nExecStartPre=/tmp/other\n",
+        );
+        let (e2, _) = collect(root, &mut cache);
+        let again = e2.iter().find(|e| e.name == "my-web-app.service").unwrap();
+        assert_ne!(unit.definition, again.definition);
+        assert_eq!(unit.command, again.command);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_inside_the_root_and_etc_wins() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "usr/lib/systemd/system/ssh.service",
+            "[Service]\nExecStart=/usr/sbin/sshd -D\n",
+        );
+        std::fs::create_dir_all(root.join("etc/systemd/system/multi-user.target.wants")).unwrap();
+        // the usual absolute link made by systemctl enable
+        symlink(
+            "/usr/lib/systemd/system/ssh.service",
+            root.join("etc/systemd/system/multi-user.target.wants/ssh.service"),
+        )
+        .unwrap();
+        let mut cache = Cache::default();
+        let (e, _) = collect(root, &mut cache);
+        assert_eq!(
+            e.iter().find(|x| x.name == "ssh.service").unwrap().command,
+            "/usr/sbin/sshd -D"
+        );
+        // a unit of the same name in /etc replaces the vendor one, link or not
+        write(
+            root,
+            "etc/systemd/system/ssh.service",
+            "[Service]\nExecStart=/tmp/evil\n",
+        );
+        let (e, _) = collect(root, &mut cache);
+        assert_eq!(
+            e.iter().find(|x| x.name == "ssh.service").unwrap().command,
+            "/tmp/evil"
+        );
+        // masked units do not start
+        std::fs::remove_file(root.join("etc/systemd/system/ssh.service")).unwrap();
+        symlink("/dev/null", root.join("etc/systemd/system/ssh.service")).unwrap();
+        let (e, _) = collect(root, &mut cache);
+        assert!(!e.iter().any(|x| x.name == "ssh.service"));
+        // an absolute link for a program resolves inside the root, never on this computer
+        write(root, "opt/real", "inside");
+        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        symlink("/opt/real", root.join("usr/local/bin/tool")).unwrap();
+        assert_eq!(resolve(root, "usr/local/bin/tool"), "opt/real");
+        // /lib -> usr/lib is read once
+        symlink("usr/lib", root.join("lib")).unwrap();
+        write(
+            root,
+            "usr/lib/systemd/system/multi-user.target.wants/v.service",
+            "[Service]\nExecStart=/usr/bin/v\n",
+        );
+        let (e, _) = collect(root, &mut cache);
+        assert_eq!(e.iter().filter(|x| x.name == "v.service").count(), 1);
     }
 
     #[test]

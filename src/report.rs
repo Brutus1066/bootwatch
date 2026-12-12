@@ -342,12 +342,15 @@ pub enum Verdict {
     Changed,
     /// There was no baseline: this snapshot became it.
     BaselineSaved,
+    /// There was no baseline although BootWatch had run here before: it was deleted or
+    /// moved. This snapshot became the baseline, and that is worth an alert.
+    BaselineMissing,
 }
 
 impl Verdict {
     pub fn exit_code(self) -> i32 {
         match self {
-            Verdict::Changed => 2,
+            Verdict::Changed | Verdict::BaselineMissing => 2,
             _ => 0,
         }
     }
@@ -422,11 +425,36 @@ pub fn changes(d: &Diff, strict: bool, all: bool) {
     }
 }
 
-pub fn baseline_saved(s: &Snapshot) {
+pub fn baseline_saved(s: &Snapshot, v: Verdict) {
+    if v == Verdict::BaselineMissing {
+        println!(
+            "  {RED}[!!] BASELINE MISSING{RED:#}  BootWatch ran here before, but the baseline is gone (deleted or moved)."
+        );
+        println!(
+            "  {DIM}What starts now ({}) was saved as a new baseline: review the list above with `bootwatch list`.{DIM:#}",
+            plural(s.entries.len(), "entry", "entries")
+        );
+        return;
+    }
     println!(
         "  {GREEN}[OK] BASELINE SAVED{GREEN:#}  {} recorded. From now on BootWatch shows what changes.",
         plural(s.entries.len(), "entry", "entries")
     );
+}
+
+/// The changes `accept` is about to accept, listed in full.
+pub fn accepting(d: &Diff) {
+    println!(
+        "  {BOLD}Changes since the baseline of {}{BOLD:#}",
+        when(&d.baseline_at)
+    );
+    if d.changes.is_empty() {
+        println!("    {DIM}nothing new, removed or changed{DIM:#}");
+    }
+    for c in &d.changes {
+        print_change(c, false);
+    }
+    println!();
 }
 
 // ---------------------------------------------------------------- JSON and Markdown
@@ -516,6 +544,7 @@ pub fn markdown(s: &Snapshot, d: Option<&Diff>, v: Verdict) -> String {
         Verdict::NoChanges => "No changes",
         Verdict::Changed => "Changed",
         Verdict::BaselineSaved => "Baseline saved",
+        Verdict::BaselineMissing => "Baseline was missing",
     };
     let _ = writeln!(out, "# BootWatch report: {title}\n");
     let _ = writeln!(out, "| | |\n|---|---|");

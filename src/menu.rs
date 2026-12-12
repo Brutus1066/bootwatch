@@ -1,7 +1,7 @@
 //! The interactive menu: numbered choices, one line of input each. It needs no special
 //! terminal support, so it works the same in PowerShell, cmd and any Linux shell.
 
-use crate::{CheckArgs, OutputArgs, ScopeArgs, accept, check, demo, list};
+use crate::{CheckArgs, OutputArgs, ScopeArgs, accept_with, check, demo, list};
 use anstream::{print, println};
 use anstyle::{AnsiColor, Style};
 use bootwatch::report;
@@ -81,17 +81,12 @@ pub fn run(scope: ScopeArgs) -> Result<i32, String> {
             Choice::List => list(scope.clone(), false, false).map(drop),
             Choice::ListAll => list(scope.clone(), false, true).map(drop),
             Choice::Accept => {
-                println!(
-                    "  {DIM}Only accept after checking every change: anything accepted is no longer shown.{DIM:#}"
-                );
-                match ask("type yes to accept >") {
-                    None => break,
-                    Some(a) if a.eq_ignore_ascii_case("yes") => accept(scope.clone()).map(drop),
-                    Some(_) => {
-                        println!("  Not accepted.");
-                        Ok(())
-                    }
-                }
+                // The list shown is the snapshot saved: nothing added in between slips in.
+                accept_with(scope.clone(), &|| {
+                    println!("  {DIM}Only accept after checking every change: anything accepted is no longer shown.{DIM:#}");
+                    ask("type yes to accept >").map(|a| a.eq_ignore_ascii_case("yes"))
+                })
+                .map(drop)
             }
             Choice::Report => {
                 let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();

@@ -92,6 +92,9 @@ pub struct FileInfo {
     /// which stays the same across updates of the same program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
+    /// Linux: the file's permission bits, to notice `chmod +x` and the like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
     /// Linux: the file can be changed by any user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub world_writable: bool,
@@ -110,6 +113,10 @@ pub struct Entry {
     pub detail: Option<String>,
     /// The file the command runs, when it could be found.
     pub file: Option<FileInfo>,
+    /// A fingerprint of the entry's whole definition where it lives in files of its own
+    /// (systemd units and their drop-ins), so that any change in them is noticed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 impl Entry {

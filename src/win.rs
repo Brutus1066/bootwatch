@@ -632,6 +632,18 @@ impl Collector {
         }
     }
 
+    /// A subkey; one that exists but cannot be read is recorded as a gap, not skipped.
+    fn sub(&mut self, parent: &Key, name: &str, parent_path: &str) -> Option<Key> {
+        match open_under(parent.0, name) {
+            Opened::Key(k) => Some(k),
+            Opened::Missing => None,
+            Opened::Failed(why) => {
+                self.gaps.push(format!(r"HKLM\{parent_path}\{name}: {why}"));
+                None
+            }
+        }
+    }
+
     fn target(&self, command: &str) -> Option<String> {
         let exists = |p: &str| Path::new(p).exists();
         let env = Env {
@@ -671,6 +683,7 @@ impl Collector {
                 command,
                 detail,
                 file: None,
+                definition: None,
             },
             target,
         ));
@@ -887,7 +900,9 @@ impl Collector {
             return;
         };
         for name in k.subkeys() {
-            let Some(s) = k.sub(&name) else { continue };
+            let Some(s) = self.sub(&k, &name, base) else {
+                continue;
+            };
             let (Some(start), Some(kind)) = (s.dword("Start"), s.dword("Type")) else {
                 continue;
             };
@@ -950,7 +965,9 @@ impl Collector {
                 continue;
             };
             for exe in k.subkeys() {
-                let Some(s) = k.sub(&exe) else { continue };
+                let Some(s) = self.sub(&k, &exe, base) else {
+                    continue;
+                };
                 if let Some(d) = s.text("Debugger").filter(|d| !d.trim().is_empty()) {
                     let detail = Some(format!("runs instead of {exe} whenever {exe} is started"));
                     self.push(Kind::Ifeo, format!(r"HKLM\{base}"), exe, d, detail);
@@ -960,7 +977,9 @@ impl Collector {
         let spe = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit";
         if let Some(k) = self.open(Hive::Lm, spe) {
             for exe in k.subkeys() {
-                let Some(s) = k.sub(&exe) else { continue };
+                let Some(s) = self.sub(&k, &exe, spe) else {
+                    continue;
+                };
                 if let Some(m) = s.text("MonitorProcess").filter(|m| !m.trim().is_empty()) {
                     let detail = Some(format!("runs whenever {exe} exits"));
                     self.push(Kind::Ifeo, format!(r"HKLM\{spe}"), exe, m, detail);
@@ -1013,7 +1032,9 @@ impl Collector {
                 continue;
             };
             for id in k.subkeys() {
-                let Some(s) = k.sub(&id) else { continue };
+                let Some(s) = self.sub(&k, &id, base) else {
+                    continue;
+                };
                 let Some(stub) = s.text("StubPath").filter(|x| !x.trim().is_empty()) else {
                     continue;
                 };
@@ -1256,20 +1277,23 @@ enum ComServer {
 
 // ---------------------------------------------------------------- shortcuts and tasks (COM)
 
-struct Com;
+/// COM for this thread. Uninitialised only if this call initialised it (an earlier
+/// initialisation in another mode is fine: the objects used work in both).
+struct Com(bool);
 
 impl Com {
     fn init() -> Com {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-        // Already initialised in another mode is fine: the objects used work in both.
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Com
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Com(hr.is_ok())
     }
 }
 
 impl Drop for Com {
     fn drop(&mut self) {
-        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
     }
 }
 

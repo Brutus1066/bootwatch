@@ -31,7 +31,7 @@ impl Cache {
             .filter_map(|e| e.file.as_ref())
         {
             if f.sha256.is_some() {
-                known.insert(f.path.to_lowercase(), f.clone());
+                known.insert(key(&f.path), f.clone());
             }
         }
         Cache { known }
@@ -74,6 +74,26 @@ fn world_writable(_: &std::fs::Metadata) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn mode(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(meta.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn mode(_: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Cache keys: Windows paths ignore case, Linux paths (starting with /) do not.
+fn key(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        path.to_lowercase()
+    }
+}
+
 /// Looks at one file. `old` is what was found last time, reused if size and time match.
 pub fn inspect_one(
     path: &Path,
@@ -91,6 +111,7 @@ pub fn inspect_one(
         problem: None,
         world_writable: false,
         original_name: None,
+        mode: None,
     };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -109,12 +130,14 @@ pub fn inspect_one(
     info.size = Some(meta.len());
     info.modified = modified(&meta);
     info.world_writable = world_writable(&meta);
+    info.mode = mode(&meta);
     if meta.len() > MAX_HASH {
         info.problem = Some("larger than 1 GiB, not hashed".into());
     } else {
         // Always hashed: size and time are easy to fake, contents are not.
         match sha256(path) {
             Ok(h) => info.sha256 = Some(h),
+            Err(_) if is_store_alias(shown) => info.problem = Some(STORE_ALIAS.into()),
             Err(e) => info.problem = Some(format!("could not read it: {e}")),
         }
     }
@@ -133,12 +156,21 @@ pub fn inspect_one(
 
 /// `shown` is the path as the user should see it (without a --root prefix).
 pub fn inspect(path: &Path, shown: &str, cache: &mut Cache, check_signature: bool) -> FileInfo {
-    let key = shown.to_lowercase();
+    let key = key(shown);
     let info = inspect_one(path, shown, cache.known.get(&key), check_signature);
     if info.sha256.is_some() {
         cache.known.insert(key, info.clone());
     }
     info
+}
+
+/// What is said about a Microsoft Store app alias: a link in WindowsApps that Windows does
+/// not let programs open; the app itself is in the protected Program Files\WindowsApps.
+pub const STORE_ALIAS: &str =
+    "a Microsoft Store app alias: the app itself is in a protected folder";
+
+fn is_store_alias(path: &str) -> bool {
+    path.to_lowercase().contains("\\microsoft\\windowsapps\\")
 }
 
 /// How many files are looked at at once.
@@ -158,7 +190,7 @@ impl Cache {
         let mut unique: Vec<&String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for p in paths {
-            if seen.insert(p.to_lowercase()) {
+            if seen.insert(key(p)) {
                 unique.push(p);
             }
         }
@@ -173,7 +205,7 @@ impl Cache {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(p) = unique.get(i) else { break };
-                        let key = p.to_lowercase();
+                        let key = key(p);
                         let info =
                             inspect_one(Path::new(p.as_str()), p, known.get(&key), check_signature);
                         results
@@ -247,7 +279,7 @@ mod tests {
             std::fs::write(&p, format!("{i}")).unwrap();
             paths.push(p.display().to_string());
         }
-        paths.push(paths[0].to_uppercase()); // the same file twice is looked at once
+        paths.push(paths[0].clone()); // the same file twice is looked at once
         let mut cache = Cache::default();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let got = cache.inspect_many(&paths, false, &|_, _| {

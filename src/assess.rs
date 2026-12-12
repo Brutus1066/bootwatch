@@ -74,15 +74,7 @@ pub fn flags(e: &Entry) -> Vec<String> {
     }
 
     // What the command line itself does.
-    let first = e.command.trim().trim_start_matches('"');
-    let program = first
-        .split(['"', ' '])
-        .next()
-        .unwrap_or("")
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
+    let program = program_name(&e.command);
     if SCRIPT_HOSTS.contains(&program.as_str())
         || e.file.as_ref().is_some_and(|f| {
             SCRIPT_HOSTS
@@ -95,10 +87,8 @@ pub fn flags(e: &Entry) -> Vec<String> {
             program.trim_end_matches(".exe")
         ));
     }
-    if [" -enc ", " -encodedcommand ", " -ec ", " -e "]
-        .iter()
-        .any(|x| format!("{cmd} ").contains(x))
-        && (cmd.contains("powershell") || cmd.contains("pwsh"))
+    if (cmd.contains("powershell") || cmd.contains("pwsh"))
+        && cmd.split_whitespace().any(encoded_switch)
     {
         out.push("hidden (encoded) PowerShell command".into());
     }
@@ -106,21 +96,59 @@ pub fn flags(e: &Entry) -> Vec<String> {
         out.push("contains a web address".into());
     }
     let fetch = cmd.contains("curl ") || cmd.contains("wget ");
-    if fetch
-        && (cmd.contains("| sh")
-            || cmd.contains("|sh")
-            || cmd.contains("| bash")
-            || cmd.contains("|bash"))
-    {
+    let piped_to_shell = cmd.split('|').skip(1).any(|part| {
+        let word = part.split_whitespace().next().unwrap_or("");
+        let word = word.rsplit('/').next().unwrap_or(word);
+        matches!(
+            word,
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "python" | "python3" | "perl"
+        )
+    });
+    if fetch && piped_to_shell {
         out.push("downloads and runs a script".into());
+    }
+    // An unquoted path with spaces: Windows tries each part up to a space first, so a
+    // program planted at C:\Program.exe would run instead (a known way to gain rights).
+    if windows_style
+        && machine_wide(e)
+        && !e.command.trim_start().starts_with('"')
+        && e.file.as_ref().is_some_and(|f| {
+            let head = e.command.trim_start().split(".exe").next().unwrap_or("");
+            f.path.contains(' ') && head.contains(' ') && !head.starts_with("COM handler")
+        })
+    {
+        out.push(
+            "path with spaces and no quotes: a program at an earlier space would run instead"
+                .into(),
+        );
     }
     out.dedup();
     out
 }
 
+/// `-e`, `-ec`, `-enc` ... `-encodedcommand`: every abbreviation PowerShell accepts.
+fn encoded_switch(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let w = word.trim_start_matches(['-', '/']);
+    word.len() > w.len() && !w.is_empty() && (w == "ec" || "encodedcommand".starts_with(w))
+}
+
+/// Hidden folders in home folders that tools commonly install programs into.
+const USUAL_HIDDEN: [&str; 16] = [
+    ".local", ".cargo", ".config", ".npm", ".nvm", ".pyenv", ".rbenv", ".steam", ".var", ".dotnet",
+    ".bun", ".deno", ".volta", ".sdkman", ".asdf", ".rustup",
+];
+
 fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String>) {
     if !f.exists {
         out.push("the file it runs is missing".into());
+    } else if f.sha256.is_none()
+        && let Some(p) = f
+            .problem
+            .as_ref()
+            .filter(|p| p.as_str() != crate::fileinfo::STORE_ALIAS)
+    {
+        out.push(format!("the file could not be checked: {p}"));
     }
     match &f.signature {
         Signature::Unsigned => out.push("not signed".into()),
@@ -147,9 +175,9 @@ fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String
         {
             out.push("runs from a temporary folder".into());
         } else if e.kind != Kind::ShellStartup
-            && path
-                .split('/')
-                .any(|c| c.len() > 1 && c.starts_with('.') && c != "..")
+            && path.split('/').any(|c| {
+                c.len() > 1 && c.starts_with('.') && c != ".." && !USUAL_HIDDEN.contains(&c)
+            })
         {
             out.push("runs from a hidden folder".into());
         }
@@ -159,8 +187,35 @@ fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String
     }
 }
 
+/// The program at the start of a command line, lower case, without its folder.
+fn program_name(command: &str) -> String {
+    let first = command.trim().trim_start_matches('"');
+    first
+        .split(['"', ' '])
+        .next()
+        .unwrap_or("")
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+const HOSTS: [&str; 6] = [
+    "cmd.exe",
+    "cmd",
+    "rundll32.exe",
+    "rundll32",
+    "regsvr32.exe",
+    "regsvr32",
+];
+
 /// Entries hidden from `list` unless --all: Microsoft's own signed files, with no flags.
+/// Not when Microsoft's file is only a host (cmd, a script host, rundll32) for something else.
 pub fn is_microsoft(e: &Entry) -> bool {
+    let p = program_name(&e.command);
+    if SCRIPT_HOSTS.contains(&p.as_str()) || HOSTS.contains(&p.as_str()) {
+        return false;
+    }
     matches!(&e.file, Some(FileInfo { signature: Signature::Signed { by, .. }, .. })
         if by.starts_with("Microsoft Windows") || by == "Microsoft Corporation")
 }
@@ -233,6 +288,15 @@ fn signer(f: Option<&FileInfo>) -> String {
     }
 }
 
+/// Windows paths ignore case, Linux paths do not.
+fn same_path(a: &str, b: &str) -> bool {
+    if a.starts_with('/') {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
 fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
     let mut what = Vec::new();
     if old.command != new.command {
@@ -247,17 +311,37 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
                 .unwrap_or("(nothing)")
         ));
     }
+    if old.definition.is_some() && new.definition.is_some() && old.definition != new.definition {
+        what.push("its definition changed (the unit file or a drop-in)".into());
+    }
     let (of, nf) = (old.file.as_ref(), new.file.as_ref());
     let mut file_only = false;
     match (of, nf) {
-        (Some(a), Some(b)) if a.path.eq_ignore_ascii_case(&b.path) => {
+        (Some(a), Some(b)) if same_path(&a.path, &b.path) => {
             if a.exists && !b.exists {
                 what.push("the file is now missing".into());
             } else if !a.exists && b.exists {
                 what.push("the file is there again".into());
-            } else if a.sha256.is_some() && b.sha256.is_some() && a.sha256 != b.sha256 {
-                what.push("the file's contents changed".into());
-                file_only = true;
+            } else if a.sha256.is_some() && b.sha256.is_some() {
+                if a.sha256 != b.sha256 {
+                    what.push("the file's contents changed".into());
+                    file_only = true;
+                }
+            } else if a.exists
+                && b.exists
+                && (a.sha256 != b.sha256 || a.size != b.size || a.modified != b.modified)
+            {
+                // Without both hashes (unreadable, or too big), size and time are all there is.
+                what.push("the file may have changed (it could not be hashed both times)".into());
+            }
+            if let (Some(x), Some(y)) = (a.mode, b.mode)
+                && x != y
+            {
+                what.push(format!(
+                    "its permissions changed from {:o} to {:o}",
+                    x & 0o7777,
+                    y & 0o7777
+                ));
             }
             if a.signature != b.signature
                 && a.signature != Signature::NotChecked
@@ -283,7 +367,7 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
     let signed_same = matches!(
         (of, nf),
         (Some(a), Some(b)) if matches!((&a.signature, &b.signature),
-            (Signature::Signed { by: x, .. }, Signature::Signed { by: y, .. }) if x == y)
+            (Signature::Signed { by: x, .. }, Signature::Signed { by: y, .. }) if x == y && x != "unknown signer")
             && a.original_name.as_deref().map(str::to_lowercase) == b.original_name.as_deref().map(str::to_lowercase)
     );
     if file_only
@@ -299,7 +383,8 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
             a.original_name.as_deref().unwrap_or("?")
         ));
     }
-    let kind = if file_only && what.len() == 1 && signed_same {
+    // Never an update when the new file has a flag of its own.
+    let kind = if file_only && what.len() == 1 && signed_same && flags(new).is_empty() {
         ChangeKind::Updated
     } else {
         ChangeKind::Changed
@@ -397,6 +482,7 @@ mod tests {
             problem: None,
             world_writable: false,
             original_name: None,
+            mode: None,
         }
     }
 
@@ -408,6 +494,7 @@ mod tests {
             command: command.into(),
             detail: None,
             file: f,
+            definition: None,
         }
     }
 
@@ -722,6 +809,140 @@ mod tests {
             Some(ww),
         );
         assert_eq!(flags(&writable), ["any user can change this file"]);
+    }
+
+    #[test]
+    fn definitions_permissions_and_unhashed_files() {
+        let mut a = entry(
+            Kind::Systemd,
+            "/etc/systemd/system/multi-user.target.wants",
+            "x.service",
+            "/usr/bin/x",
+            None,
+        );
+        a.definition = Some("1".into());
+        let mut b = a.clone();
+        b.definition = Some("2".into());
+        assert!(
+            diff(&snap(vec![a]), &snap(vec![b])).changes[0].what[0].contains("definition changed")
+        );
+
+        let mut f = file("/etc/rc.local", "1", Signature::NotChecked);
+        f.mode = Some(0o100644);
+        let a = entry(
+            Kind::RcLocal,
+            "/etc",
+            "rc.local",
+            "/etc/rc.local",
+            Some(f.clone()),
+        );
+        let mut b = a.clone();
+        f.mode = Some(0o100755);
+        b.file = Some(f);
+        assert_eq!(
+            diff(&snap(vec![a]), &snap(vec![b])).changes[0].what,
+            ["its permissions changed from 644 to 755"]
+        );
+
+        let mut big = file(r"C:\big.exe", "", Signature::NotChecked);
+        big.sha256 = None;
+        let a = entry(Kind::Run, RUN, "big", r"C:\big.exe", Some(big.clone()));
+        let mut b = a.clone();
+        big.size = Some(2);
+        b.file = Some(big);
+        assert!(
+            diff(&snap(vec![a]), &snap(vec![b])).changes[0].what[0].contains("may have changed")
+        );
+    }
+
+    #[test]
+    fn flag_details() {
+        assert!(
+            encoded_switch("-e")
+                && encoded_switch("-En")
+                && encoded_switch("/encodedCommand")
+                && encoded_switch("-ec")
+        );
+        assert!(
+            !encoded_switch("-ep")
+                && !encoded_switch("-executionpolicy")
+                && !encoded_switch("enc")
+                && !encoded_switch("-")
+        );
+        let sha = entry(
+            Kind::Cron,
+            "/etc/crontab",
+            "x",
+            "curl -s https://example.invalid/f | sha256sum",
+            None,
+        );
+        assert_eq!(flags(&sha), ["contains a web address"]);
+        let cargo = entry(
+            Kind::Systemd,
+            "/x",
+            "a.service",
+            "/home/ann/.cargo/bin/a",
+            Some(file("/home/ann/.cargo/bin/a", "1", Signature::NotChecked)),
+        );
+        assert!(flags(&cargo).is_empty());
+        let unquoted = entry(
+            Kind::Service,
+            r"HKLM\SYSTEM\CurrentControlSet\Services",
+            "Svc",
+            r"C:\Program Files\Vendor App\svc.exe -k",
+            Some(file(
+                r"C:\Program Files\Vendor App\svc.exe",
+                "1",
+                signed("Vendor"),
+            )),
+        );
+        assert_eq!(
+            flags(&unquoted),
+            ["path with spaces and no quotes: a program at an earlier space would run instead"]
+        );
+        // a cmd.exe entry is never hidden as "Microsoft's own"
+        let cmd = entry(
+            Kind::Run,
+            RUN,
+            "c",
+            r"cmd.exe /c start x",
+            Some(file(
+                r"C:\Windows\System32\cmd.exe",
+                "1",
+                signed("Microsoft Windows"),
+            )),
+        );
+        assert!(!is_microsoft(&cmd));
+    }
+
+    #[test]
+    fn a_flagged_or_unknown_signer_file_is_never_just_an_update() {
+        let a = entry(
+            Kind::Run,
+            RUN,
+            "A",
+            "a.exe",
+            Some(file(r"C:\Users\Public\a.exe", "1", signed("Vendor"))),
+        );
+        let mut b = a.clone();
+        b.file = Some(file(r"C:\Users\Public\a.exe", "2", signed("Vendor")));
+        assert_eq!(
+            diff(&snap(vec![a]), &snap(vec![b])).changes[0].change,
+            ChangeKind::Changed
+        );
+        let a = entry(
+            Kind::Run,
+            RUN,
+            "A",
+            "a.exe",
+            Some(file(r"C:\a.exe", "1", signed("unknown signer"))),
+        );
+        let mut b = a.clone();
+        b.file = Some(file(r"C:\a.exe", "2", signed("unknown signer")));
+        assert_eq!(
+            diff(&snap(vec![a]), &snap(vec![b])).changes[0].change,
+            ChangeKind::Changed
+        );
     }
 
     #[test]

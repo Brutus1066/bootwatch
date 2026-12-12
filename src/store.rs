@@ -60,6 +60,15 @@ impl Store {
         self.dir
             .join(format!("baseline-{}.json", stem(&self.scope)))
     }
+    /// Made when the usual baseline is first saved, so that a baseline deleted later is
+    /// noticed instead of silently replaced.
+    pub fn marker_path(&self) -> PathBuf {
+        self.dir
+            .join(format!("baseline-{}.made", stem(&self.scope)))
+    }
+    pub fn mark(&self) {
+        let _ = std::fs::write(self.marker_path(), "BootWatch saved a baseline here.\n");
+    }
     pub fn last_path(&self) -> PathBuf {
         self.dir.join(format!("last-{}.json", stem(&self.scope)))
     }
@@ -84,23 +93,43 @@ pub fn read(path: &Path) -> Result<Snapshot, String> {
     Snapshot::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read_optional(path: &Path) -> Result<Option<Snapshot>, String> {
+pub fn read_optional(path: &Path) -> Result<Option<Snapshot>, String> {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         _ => read(path).map(Some),
     }
 }
 
-/// Writes next to the target and renames, so a crash never leaves half a file.
+/// Writes a new file next to the target and renames it over, so a crash never leaves half a
+/// file. The temporary name is unique and created fresh, so it cannot follow a planted link.
 pub fn write_atomic(path: &Path, s: &Snapshot) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text + "\n")
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())? + "\n";
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "snapshot".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    let written = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", tmp.display()));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("could not write {}: {e}", path.display())

@@ -14,6 +14,7 @@ fn file(path: &str, sha: &str, sig: Signature) -> Option<FileInfo> {
         problem: None,
         world_writable: false,
         original_name: None,
+        mode: None,
     })
 }
 
@@ -39,6 +40,7 @@ fn entry(
         command: command.into(),
         detail: detail.map(String::from),
         file: f,
+        definition: None,
     }
 }
 
