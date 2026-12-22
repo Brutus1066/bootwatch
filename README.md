@@ -110,7 +110,7 @@ Every file is hashed on every run, because a file's size and time are easy to fa
 - Browser extensions, Explorer shell extensions, Winsock providers and boot sectors. Sysinternals [Autoruns](https://learn.microsoft.com/sysinternals/downloads/autoruns) covers more Windows locations; BootWatch adds a saved baseline with change reports, Linux, JSON and Markdown output, and open source.
 - WMI subscriptions outside `root\subscription` and `root\default`. A consumer type has to be registered in a namespace before it can be used there, and the standard ones are registered in these two; reading all of them (309 namespaces on a test PC) took about a minute. Temporary subscriptions, which end when the program that made them stops, are not startup entries and are not listed.
 - Manual services without a trigger. They start only when a program asks for them.
-- The registry of a Windows account that is not signed in: Windows has not loaded it, and BootWatch does not load it. That is listed under "could not be read", and what was seen there before shows as `? UNREAD`, not removed.
+- The registry of a Windows account that is not signed in: Windows has not loaded it, and BootWatch does not load it. That is listed under "could not be read", and what was seen there before shows as `? UNREAD`, not removed. That alone does not count as a change.
 - Whether a signed file is harmful. A valid signature says who made a file, not that it is safe.
 - macOS startup items. The macOS build can check Linux files with `--root` and compare saved snapshots.
 - Which package a file belongs to on Fedora, Arch and other systems without dpkg. There, a package update shows as a change, because nothing tells it from a replacement.

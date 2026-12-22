@@ -404,11 +404,13 @@ impl Diff {
     pub fn count(&self, k: ChangeKind) -> usize {
         self.changes.iter().filter(|c| c.change == k).count()
     }
-    /// Changes that are not signed updates.
+    /// Changes that count: not updates, and not another account that is signed out now (its
+    /// entries are in the baseline, and are compared again when it signs in).
     pub fn important(&self) -> usize {
         self.changes
             .iter()
             .filter(|c| c.change != ChangeKind::Updated)
+            .filter(|c| !(c.change == ChangeKind::Unchecked && c.entry.kind == Kind::OtherUser))
             .count()
     }
 }
@@ -1350,6 +1352,26 @@ mod tests {
             com(r"used by this account in place of C:\Program Files\App\a.dll"),
             0
         );
+    }
+
+    #[test]
+    fn another_account_signing_out_is_shown_but_is_no_alarm() {
+        let e = |kind| entry(kind, r"HKU\S-1-5-21-1\Run", "App", r"C:\x\a.exe", None);
+        let gone = |kind| {
+            let old = snap(vec![e(kind)]);
+            let mut new = snap(Vec::new());
+            new.sources = Some(crate::model::WINDOWS_KINDS.to_vec());
+            new.incomplete = vec![kind];
+            let d = diff(&old, &new);
+            assert_eq!(d.changes[0].change, ChangeKind::Unchecked);
+            d.important()
+        };
+        assert_eq!(gone(Kind::OtherUser), 0);
+        assert_eq!(gone(Kind::Service), 1);
+        // but an entry that is really gone while the account can be read does count
+        let mut read = snap(Vec::new());
+        read.sources = Some(crate::model::WINDOWS_KINDS.to_vec());
+        assert_eq!(diff(&snap(vec![e(Kind::OtherUser)]), &read).important(), 1);
     }
 
     #[test]
