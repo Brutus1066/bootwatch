@@ -23,6 +23,22 @@ pub enum Kind {
     ActiveSetup,
     Lsa,
     WmiSubscription,
+    TriggerService,
+    RecoveryCommand,
+    LogonScript,
+    OtherUser,
+    Accessibility,
+    SignInProvider,
+    PrintMonitor,
+    TimeProvider,
+    AppCert,
+    NetshHelper,
+    PowerShellProfile,
+    CommandAutoRun,
+    Screensaver,
+    FileType,
+    ComOverride,
+    Office,
     // Linux
     Systemd,
     Cron,
@@ -31,6 +47,15 @@ pub enum Kind {
     RcLocal,
     Preload,
     ShellStartup,
+    Anacron,
+    AtJob,
+    Generator,
+    Udev,
+    KernelModule,
+    Pam,
+    NetworkHook,
+    LoginMessage,
+    SessionScript,
 }
 
 impl Kind {
@@ -56,25 +81,125 @@ impl Kind {
             Kind::RcLocal => "rc.local",
             Kind::Preload => "ld.so.preload",
             Kind::ShellStartup => "Shell startup file",
+            Kind::TriggerService => "Triggered service",
+            Kind::RecoveryCommand => "Service recovery command",
+            Kind::LogonScript => "Logon script",
+            Kind::OtherUser => "Other account's startup",
+            Kind::Accessibility => "Sign-in screen tool",
+            Kind::SignInProvider => "Sign-in provider",
+            Kind::PrintMonitor => "Print component",
+            Kind::TimeProvider => "Time provider",
+            Kind::AppCert => "AppCert DLL",
+            Kind::NetshHelper => "Netsh helper",
+            Kind::PowerShellProfile => "PowerShell profile",
+            Kind::CommandAutoRun => "Command Prompt AutoRun",
+            Kind::Screensaver => "Screensaver",
+            Kind::FileType => "File type handler",
+            Kind::ComOverride => "COM override",
+            Kind::Office => "Office startup",
+            Kind::Anacron => "anacron job",
+            Kind::AtJob => "at job",
+            Kind::Generator => "systemd generator",
+            Kind::Udev => "udev rule",
+            Kind::KernelModule => "Kernel module",
+            Kind::Pam => "Sign-in module (PAM)",
+            Kind::NetworkHook => "Network script",
+            Kind::LoginMessage => "Login message script",
+            Kind::SessionScript => "Session script",
+        }
+    }
+
+    /// The MITRE ATT&CK technique that describes this place, to look it up:
+    /// `T1547.001` is https://attack.mitre.org/techniques/T1547/001/.
+    pub fn technique(self) -> &'static str {
+        match self {
+            Kind::Run => "T1547.001",
+            Kind::RunOnce => "T1547.001",
+            Kind::StartupFolder => "T1547.001",
+            Kind::Service => "T1543.003",
+            Kind::Driver => "T1543.003",
+            Kind::Task => "T1053.005",
+            Kind::Winlogon => "T1547.004",
+            Kind::BootExecute => "T1547.001",
+            Kind::Ifeo => "T1546.012",
+            Kind::AppInit => "T1546.010",
+            Kind::ActiveSetup => "T1547.014",
+            Kind::Lsa => "T1547.005",
+            Kind::WmiSubscription => "T1546.003",
+            Kind::Systemd => "T1543.002",
+            Kind::Cron => "T1053.003",
+            Kind::Autostart => "T1547.013",
+            Kind::InitScript => "T1037.004",
+            Kind::RcLocal => "T1037.004",
+            Kind::Preload => "T1574.006",
+            Kind::ShellStartup => "T1546.004",
+            Kind::TriggerService => "T1543.003",
+            Kind::RecoveryCommand => "T1543.003",
+            Kind::LogonScript => "T1037",
+            Kind::OtherUser => "T1547.001",
+            Kind::Accessibility => "T1546.008",
+            Kind::SignInProvider => "T1556",
+            Kind::PrintMonitor => "T1547.010",
+            Kind::TimeProvider => "T1547.003",
+            Kind::AppCert => "T1546.009",
+            Kind::NetshHelper => "T1546.007",
+            Kind::PowerShellProfile => "T1546.013",
+            Kind::CommandAutoRun => "T1546",
+            Kind::Screensaver => "T1546.002",
+            Kind::FileType => "T1546.001",
+            Kind::ComOverride => "T1546.015",
+            Kind::Office => "T1137",
+            Kind::Anacron => "T1053.003",
+            Kind::AtJob => "T1053.002",
+            Kind::Generator => "T1543.002",
+            Kind::Udev => "T1546.017",
+            Kind::KernelModule => "T1547.006",
+            Kind::Pam => "T1556.003",
+            Kind::NetworkHook => "T1546",
+            Kind::LoginMessage => "T1546",
+            Kind::SessionScript => "T1546.004",
         }
     }
 
     /// Whether a snapshot looked for this kind. Snapshots saved before the `sources` field
-    /// existed (BootWatch 0.1) looked for every kind except WMI subscriptions.
+    /// existed (BootWatch 0.1) looked for the kinds that version knew.
     pub fn looked_for_in(self, s: &Snapshot) -> bool {
         match &s.sources {
             Some(v) => v.contains(&self),
-            None => self != Kind::WmiSubscription,
+            None => KINDS_0_1.contains(&self),
         }
     }
 }
+
+/// What BootWatch 0.1 looked for.
+const KINDS_0_1: [Kind; 19] = [
+    Kind::Run,
+    Kind::RunOnce,
+    Kind::StartupFolder,
+    Kind::Service,
+    Kind::Driver,
+    Kind::Task,
+    Kind::Winlogon,
+    Kind::BootExecute,
+    Kind::Ifeo,
+    Kind::AppInit,
+    Kind::ActiveSetup,
+    Kind::Lsa,
+    Kind::Systemd,
+    Kind::Cron,
+    Kind::Autostart,
+    Kind::InitScript,
+    Kind::RcLocal,
+    Kind::Preload,
+    Kind::ShellStartup,
+];
 
 /// A part of a collector, and the kinds of entry it finds: when it records a place it could
 /// not read, those kinds are incomplete.
 pub type Section<T> = (fn(&mut T), &'static [Kind]);
 
 /// What BootWatch looks for on Windows.
-pub const WINDOWS_KINDS: [Kind; 13] = [
+pub const WINDOWS_KINDS: [Kind; 29] = [
     Kind::Run,
     Kind::RunOnce,
     Kind::StartupFolder,
@@ -88,10 +213,26 @@ pub const WINDOWS_KINDS: [Kind; 13] = [
     Kind::ActiveSetup,
     Kind::Lsa,
     Kind::WmiSubscription,
+    Kind::TriggerService,
+    Kind::RecoveryCommand,
+    Kind::LogonScript,
+    Kind::OtherUser,
+    Kind::Accessibility,
+    Kind::SignInProvider,
+    Kind::PrintMonitor,
+    Kind::TimeProvider,
+    Kind::AppCert,
+    Kind::NetshHelper,
+    Kind::PowerShellProfile,
+    Kind::CommandAutoRun,
+    Kind::Screensaver,
+    Kind::FileType,
+    Kind::ComOverride,
+    Kind::Office,
 ];
 
 /// What BootWatch looks for on Linux.
-pub const LINUX_KINDS: [Kind; 7] = [
+pub const LINUX_KINDS: [Kind; 16] = [
     Kind::Systemd,
     Kind::Cron,
     Kind::Autostart,
@@ -99,6 +240,15 @@ pub const LINUX_KINDS: [Kind; 7] = [
     Kind::RcLocal,
     Kind::Preload,
     Kind::ShellStartup,
+    Kind::Anacron,
+    Kind::AtJob,
+    Kind::Generator,
+    Kind::Udev,
+    Kind::KernelModule,
+    Kind::Pam,
+    Kind::NetworkHook,
+    Kind::LoginMessage,
+    Kind::SessionScript,
 ];
 
 /// Who signed a file (Windows Authenticode).
@@ -141,6 +291,43 @@ pub struct FileInfo {
     /// Linux: the file can be changed by any user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub world_writable: bool,
+    /// Debian and Ubuntu: the installed package this file belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<Package>,
+    /// A script: what stood out in its text (see `content`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signs: Vec<String>,
+}
+
+/// The package a file came with, according to the system's own package database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    pub name: String,
+    /// The file is the same as the one the package installed.
+    pub intact: bool,
+    /// A settings file, which the administrator may change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config: bool,
+}
+
+impl FileInfo {
+    /// A file about which only the path is known so far.
+    pub fn at(path: &str) -> FileInfo {
+        FileInfo {
+            path: path.to_string(),
+            exists: false,
+            size: None,
+            modified: None,
+            sha256: None,
+            signature: Signature::NotChecked,
+            problem: None,
+            original_name: None,
+            mode: None,
+            world_writable: false,
+            package: None,
+            signs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +347,10 @@ pub struct Entry {
     /// (systemd units and their drop-ins), so that any change in them is noticed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
+    /// Debian and Ubuntu: an installed package set this up, and neither the files that
+    /// define it nor the file it runs were changed since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packaged: bool,
 }
 
 impl Entry {
@@ -285,6 +476,7 @@ mod tests {
         assert!(s.incomplete.is_empty());
         assert!(Kind::Run.looked_for_in(&s));
         assert!(!Kind::WmiSubscription.looked_for_in(&s));
+        assert!(!Kind::Pam.looked_for_in(&s) && Kind::Cron.looked_for_in(&s));
         // and a new snapshot keeps both fields
         let mut s2 = s.clone();
         s2.sources = Some(WINDOWS_KINDS.to_vec());

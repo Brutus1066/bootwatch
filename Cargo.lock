@@ -69,12 +69,13 @@ dependencies = [
 
 [[package]]
 name = "bootwatch"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anstream",
  "anstyle",
  "clap",
  "jiff",
+ "md-5",
  "roxmltree",
  "serde",
  "serde_json",
@@ -272,6 +273,16 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
 
 [[package]]
 name = "memchr"

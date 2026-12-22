@@ -4,7 +4,9 @@
 
 pub mod assess;
 pub mod cmdline;
+pub mod content;
 pub mod demo;
+pub mod dpkg;
 pub mod fileinfo;
 pub mod model;
 pub mod platform;

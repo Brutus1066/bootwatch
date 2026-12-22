@@ -10,6 +10,8 @@ pub struct Env<'a> {
     pub exists: &'a dyn Fn(&str) -> bool,
     /// Like C:\Windows.
     pub windir: String,
+    /// The folders of the computer's PATH, after the Windows folders.
+    pub path: Vec<String>,
 }
 
 const RUNNABLE: [&str; 6] = [".exe", ".com", ".bat", ".cmd", ".dll", ".sys"];
@@ -74,7 +76,7 @@ pub fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-/// A bare name like `explorer.exe` is looked for in System32 and the Windows folder.
+/// A bare name like `explorer.exe` is looked for in the Windows folders, then on the PATH.
 fn locate(name: &str, env: &Env) -> Option<String> {
     let name = normalize(name, &env.windir);
     if name.contains('\\') || name.contains('/') {
@@ -92,7 +94,14 @@ fn locate(name: &str, env: &Env) -> Option<String> {
     } else {
         vec![name.clone(), format!("{name}.exe")]
     };
-    for dir in [format!(r"{}\System32", env.windir), env.windir.clone()] {
+    // PowerShell has a folder of its own, which is on the PATH of every Windows.
+    let dirs = [
+        format!(r"{}\System32", env.windir),
+        env.windir.clone(),
+        format!(r"{}\System32\WindowsPowerShell\v1.0", env.windir),
+    ];
+    for dir in dirs.iter().chain(&env.path) {
+        let dir = dir.trim_end_matches('\\');
         for n in &names {
             let p = format!(r"{dir}\{n}");
             if (env.exists)(&p) {
@@ -157,8 +166,20 @@ fn file_name(p: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// `-File`, and the short forms PowerShell accepts for it.
+fn is_file_switch(a: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let w = a.trim_start_matches(['-', '/']);
+    w.len() < a.len() && !w.is_empty() && "file".starts_with(w)
+}
+
 /// The file a command line runs, or `None` if it names no file.
 pub fn target(command: &str, env: &Env) -> Option<String> {
+    target_in(command, env, 0)
+}
+
+/// `depth`: a command can start another one (`cmd /c`, `conhost`), which is followed.
+fn target_in(command: &str, env: &Env, depth: usize) -> Option<String> {
     let s = (env.expand)(command.trim());
     let s = s.trim();
     if s.is_empty() {
@@ -189,7 +210,7 @@ pub fn target(command: &str, env: &Env) -> Option<String> {
         "powershell.exe" | "pwsh.exe" => {
             let after_file = args
                 .iter()
-                .position(|a| matches!(a.to_ascii_lowercase().as_str(), "-file" | "-f" | "/file"))
+                .position(|a| is_file_switch(a))
                 .and_then(|i| args.get(i + 1));
             let script = after_file.or_else(|| {
                 args.iter()
@@ -210,18 +231,93 @@ pub fn target(command: &str, env: &Env) -> Option<String> {
             Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
         }
         "cmd.exe" => {
-            let script = args
+            let lower = rest.to_ascii_lowercase();
+            let inner = ["/c", "/k", "/r"]
                 .iter()
-                .position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))
-                .and_then(|i| args.get(i + 1))
-                .filter(|a| {
-                    let l = a.to_ascii_lowercase();
-                    l.ends_with(".bat") || l.ends_with(".cmd")
-                });
+                .filter_map(|s| lower.find(s))
+                .min()
+                .and_then(|at| rest.get(at + 2..))
+                .map(cmd_line)
+                .filter(|_| depth < 3);
+            // Only a file with a full path: `cmd /c echo` runs nothing else.
+            Some(
+                inner
+                    .and_then(|line| target_in(&line, env, depth + 1))
+                    .filter(|t| script_path(t, env).is_some() && (env.exists)(t) || is_batch(t))
+                    .unwrap_or(path),
+            )
+        }
+        // `conhost --headless program`: a known way to start something without a window.
+        "conhost.exe" => {
+            let at = args.iter().position(|a| !a.starts_with("--"));
+            let inner = at.filter(|_| depth < 3).map(|i| {
+                let quote = |a: &String| {
+                    if a.contains(' ') {
+                        format!("\"{a}\"")
+                    } else {
+                        a.clone()
+                    }
+                };
+                args[i..].iter().map(quote).collect::<Vec<_>>().join(" ")
+            });
+            Some(
+                inner
+                    .and_then(|line| target_in(&line, env, depth + 1))
+                    .unwrap_or(path),
+            )
+        }
+        "python.exe" | "pythonw.exe" | "py.exe" | "pyw.exe" | "node.exe" | "perl.exe"
+        | "ruby.exe" | "php.exe" => {
+            // `-c code` and `-m module` name no file.
+            let script = args
+                .first()
+                .filter(|a| !matches!(a.as_str(), "-c" | "-m" | "-e"))
+                .and_then(|_| args.iter().find(|a| !a.starts_with('-')));
             Some(script.and_then(|s| script_path(s, env)).unwrap_or(path))
+        }
+        "java.exe" | "javaw.exe" => {
+            let jar = args
+                .iter()
+                .position(|a| a == "-jar")
+                .and_then(|i| args.get(i + 1));
+            Some(jar.and_then(|s| script_path(s, env)).unwrap_or(path))
         }
         _ => Some(path),
     }
+}
+
+/// What `cmd /c` runs: without the outer quotes cmd takes off, `start`, `call` and `@`.
+fn cmd_line(s: &str) -> String {
+    let mut s = s.trim();
+    // cmd removes the first and the last quote when there are more than two of them.
+    if s.starts_with('"') && s.ends_with('"') && (s.matches('"').count() > 2 || !s.contains(":\\"))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    s = s.trim_start_matches('@');
+    loop {
+        let before = s;
+        for word in ["start ", "call "] {
+            if let Some(rest) = strip_prefix_ci(s, word) {
+                s = rest.trim_start();
+                // start's window title and switches
+                if let Some(t) = s.strip_prefix("\"\"") {
+                    s = t.trim_start();
+                }
+                while s.starts_with('/') {
+                    s = s.split_once(' ').map_or("", |(_, r)| r.trim_start());
+                }
+            }
+        }
+        if s == before {
+            return s.to_string();
+        }
+    }
+}
+
+fn is_batch(t: &str) -> bool {
+    let l = t.to_ascii_lowercase();
+    (l.ends_with(".bat") || l.ends_with(".cmd")) && l.contains(":\\")
 }
 
 /// A script named on a command line, when it has a full path (a bare name depends on the
@@ -249,6 +345,7 @@ mod tests {
                     expand: &expand,
                     exists: &exists,
                     windir: r"C:\Windows".into(),
+                    path: vec![r"C:\Tools\".into()],
                 },
             )
         }
@@ -391,6 +488,36 @@ mod tests {
             t(r"wscript.exe s.vbs").unwrap(),
             r"C:\Windows\System32\wscript.exe"
         );
+    }
+
+    #[test]
+    fn a_bare_powershell_is_followed_to_its_script() {
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let t = with(&[
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\conhost.exe",
+            r"C:\Tools\python.exe",
+            r"C:\x\a b.ps1",
+            r"C:\x\run.exe",
+        ]);
+        let script = r"C:\x\a b.ps1";
+        for line in [
+            r#"powershell.exe -NoProfile -WindowStyle Hidden -File "C:\x\a b.ps1""#,
+            r#"powershell -NoP -fi "C:\x\a b.ps1""#,
+            r#"conhost.exe --headless powershell.exe -File "C:\x\a b.ps1""#,
+            r#"cmd.exe /c start "" /min powershell -File "C:\x\a b.ps1""#,
+            r#"cmd /d /c "powershell -File "C:\x\a b.ps1"""#,
+        ] {
+            assert_eq!(t(line).as_deref(), Some(script), "{line}");
+        }
+        assert_eq!(t("powershell.exe -c Get-Date").unwrap(), ps);
+        assert_eq!(t(r"cmd /c C:\x\run.exe").unwrap(), r"C:\x\run.exe");
+        // a batch file that is gone is still worth knowing about
+        assert_eq!(t(r"cmd /c C:\x\gone.bat").unwrap(), r"C:\x\gone.bat");
+        // found on the PATH, and followed to its script
+        assert_eq!(t(r"python.exe -u C:\x\job.py").unwrap(), r"C:\x\job.py");
+        assert_eq!(t("python -m http.server").unwrap(), r"C:\Tools\python.exe");
     }
 
     #[test]

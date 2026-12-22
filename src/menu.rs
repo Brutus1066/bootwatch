@@ -29,7 +29,7 @@ fn items() -> Vec<(Choice, &'static str)> {
             (Choice::Check, "Check what changed since the baseline"),
             (
                 Choice::List,
-                "Show what starts automatically (not Microsoft's own)",
+                "Show what starts automatically (not the system's own)",
             ),
             (Choice::ListAll, "Show everything, with hashes"),
             (Choice::Accept, "Accept what starts now as the new baseline"),

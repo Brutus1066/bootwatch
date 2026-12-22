@@ -241,6 +241,7 @@ pub fn entries(
                 command,
                 detail: Some(detail.join("; ")),
                 file: None,
+                packaged: false,
                 definition: Some(hex(&h.finalize())),
             },
             file,

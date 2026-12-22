@@ -23,7 +23,7 @@ struct Cli {
     check: CheckArgs,
 }
 
-const EXIT_HELP: &str = "Exit codes: 0 no changes (or baseline saved), 2 changes, 1 error.
+const EXIT_HELP: &str = "Exit codes: 0 no changes (or baseline saved), 1 changes, 2 error (nothing was compared).
 Baselines are kept in %LOCALAPPDATA%\\bootwatch (or ~/.local/state/bootwatch); BOOTWATCH_DATA changes it.";
 
 #[derive(Subcommand)]
@@ -32,7 +32,8 @@ enum Command {
     Menu(ScopeArgs),
     /// Show what changed since the baseline (the default). The first run saves the baseline.
     Check(CheckArgs),
-    /// List what starts automatically, with flags. Microsoft's own entries are hidden unless --all.
+    /// List what starts automatically, with flags. Entries signed by Microsoft, or
+    /// unchanged from an installed Debian or Ubuntu package, are hidden unless --all.
     List {
         #[command(flatten)]
         scope: ScopeArgs,
@@ -87,7 +88,7 @@ struct OutputArgs {
     /// List everything: every updated file, full commands, hashes.
     #[arg(long)]
     all: bool,
-    /// Count files updated by the same signer as changes too (exit 2).
+    /// Count files updated by the same signer as changes too (exit 1).
     #[arg(long)]
     strict: bool,
     /// Also write the report to a file: .md (Markdown) or .json.
@@ -104,12 +105,12 @@ struct CheckArgs {
 }
 
 fn main() -> ExitCode {
-    // Usage errors exit 1: 2 means "changes found".
+    // The same codes as the other Kindware tools: 1 findings, 2 could not run.
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
-            return ExitCode::from(if e.use_stderr() { 1 } else { 0 });
+            return ExitCode::from(if e.use_stderr() { 2 } else { 0 });
         }
     };
     let bare = std::env::args_os().len() == 1
@@ -134,7 +135,7 @@ fn main() -> ExitCode {
                 anstyle::AnsiColor::BrightRed.on_default().bold().render(),
                 anstyle::Reset.render()
             );
-            ExitCode::from(1)
+            ExitCode::from(2)
         }
     }
 }
@@ -255,10 +256,10 @@ fn show(
                 anstream::println!("  Report saved to {}", shown.display());
             }
             Ok(()) => {}
-            // The check's own answer still counts: changes stay 2, otherwise 1.
+            // The report was asked for and is not there: that must not look like a normal run.
             Err(e) => {
                 anstream::eprintln!("error: {e}");
-                code = code.max(1);
+                code = 2;
             }
         }
     }

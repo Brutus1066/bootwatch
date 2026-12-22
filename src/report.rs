@@ -51,7 +51,40 @@ fn label(name: &str) -> String {
     format!("  {DIM}{name:<10}{DIM:#} ")
 }
 
+/// Names and commands come from the computer being checked: control characters could steer
+/// the terminal, and invisible or right-to-left ones could make a name look like another.
+fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let hidden = c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{061c}' | '\u{feff}');
+            if hidden { '\u{fffd}' } else { c }
+        })
+        .collect()
+}
+
+/// The entry with every text safe to print.
+fn printable(e: &Entry) -> Entry {
+    let mut e = e.clone();
+    for s in [&mut e.location, &mut e.name, &mut e.command] {
+        *s = plain(s);
+    }
+    e.detail = e.detail.as_deref().map(plain);
+    if let Some(f) = &mut e.file {
+        f.path = plain(&f.path);
+        if let Signature::Signed { by, .. } = &mut f.signature {
+            *by = plain(by);
+        }
+        if let Some(p) = &mut f.package {
+            p.name = plain(&p.name);
+        }
+    }
+    e
+}
+
 fn cut(s: &str, all: bool) -> String {
+    let s = &plain(s);
     if all || s.chars().count() <= SHORT {
         s.to_string()
     } else {
@@ -94,6 +127,31 @@ fn short_kind(k: Kind) -> &'static str {
         Kind::RcLocal => "rc.local",
         Kind::Preload => "ld.so.preload",
         Kind::ShellStartup => "Shell startup",
+        Kind::TriggerService => "Triggered",
+        Kind::RecoveryCommand => "Recovery",
+        Kind::LogonScript => "Logon scripts",
+        Kind::OtherUser => "Other accounts",
+        Kind::Accessibility => "Sign-in tools",
+        Kind::SignInProvider => "Sign-in",
+        Kind::PrintMonitor => "Print",
+        Kind::TimeProvider => "Time",
+        Kind::AppCert => "AppCert",
+        Kind::NetshHelper => "Netsh",
+        Kind::PowerShellProfile => "PS profiles",
+        Kind::CommandAutoRun => "cmd AutoRun",
+        Kind::Screensaver => "Screensaver",
+        Kind::FileType => "File types",
+        Kind::ComOverride => "COM overrides",
+        Kind::Office => "Office",
+        Kind::Anacron => "anacron",
+        Kind::AtJob => "at",
+        Kind::Generator => "Generators",
+        Kind::Udev => "udev",
+        Kind::KernelModule => "Kernel modules",
+        Kind::Pam => "PAM",
+        Kind::NetworkHook => "Network scripts",
+        Kind::LoginMessage => "motd",
+        Kind::SessionScript => "Session scripts",
     }
 }
 
@@ -159,7 +217,7 @@ pub fn summary(s: &Snapshot, all: bool) {
         );
         let shown = if all { s.gaps.len() } else { 5 };
         for g in s.gaps.iter().take(shown) {
-            println!("             {DIM}{g}{DIM:#}");
+            println!("             {DIM}{}{DIM:#}", plain(g));
         }
         if s.gaps.len() > shown {
             println!(
@@ -199,6 +257,14 @@ fn signature_text(e: &Entry) -> (Style, String) {
             ),
             Signature::Unsigned => (YELLOW, "not signed".into()),
             Signature::Invalid { .. } => (RED, "bad signature".into()),
+            Signature::NotChecked if f.package.is_some() => {
+                let p = f.package.as_ref().map_or("", |p| p.name.as_str());
+                match f.package.as_ref() {
+                    Some(k) if k.intact => (GREEN, format!("from package {p}")),
+                    Some(k) if k.config => (DIM, format!("settings file of {p}, edited")),
+                    _ => (RED, format!("not as package {p} installed it")),
+                }
+            }
             Signature::NotChecked => (
                 DIM,
                 f.sha256
@@ -224,6 +290,7 @@ fn where_line(e: &Entry) -> Option<String> {
 }
 
 fn print_entry(e: &Entry, flags: &[String], all: bool, indent: &str, show_kind: bool) {
+    let e = &printable(e);
     let (style, sig) = signature_text(e);
     if show_kind {
         println!(
@@ -246,8 +313,14 @@ fn print_entry(e: &Entry, flags: &[String], all: bool, indent: &str, show_kind: 
             println!("{indent}  {DIM}sha256: {h}{DIM:#}");
         }
     }
+    if all {
+        println!(
+            "{indent}  {DIM}technique: {} (attack.mitre.org){DIM:#}",
+            e.kind.technique()
+        );
+    }
     for f in flags {
-        println!("{indent}  {YELLOW}! {f}{YELLOW:#}");
+        println!("{indent}  {YELLOW}! {}{YELLOW:#}", plain(f));
     }
 }
 
@@ -258,7 +331,7 @@ pub fn list(s: &Snapshot, all: bool) {
     let mut last = None;
     for e in &s.entries {
         let flags = assess::flags(e);
-        if !all && flags.is_empty() && assess::is_microsoft(e) {
+        if !all && flags.is_empty() && assess::is_the_systems(e) {
             hidden += 1;
             continue;
         }
@@ -275,8 +348,13 @@ pub fn list(s: &Snapshot, all: bool) {
     if hidden > 0 {
         println!();
         println!(
-            "  {DIM}{} signed by Microsoft and with nothing flagged are not shown: --all shows them.{DIM:#}",
-            plural(hidden, "entry", "entries")
+            "  {DIM}{} {} and with nothing flagged are not shown: --all shows them.{DIM:#}",
+            plural(hidden, "entry", "entries"),
+            if s.os == "windows" {
+                "signed by Microsoft"
+            } else {
+                "unchanged from an installed package"
+            }
         );
     }
     println!();
@@ -323,21 +401,22 @@ fn change_tag(k: ChangeKind) -> (Style, &'static str) {
 
 fn print_change(c: &Change, all: bool) {
     let (style, tag) = change_tag(c.change);
-    let (sig_style, sig) = signature_text(&c.entry);
+    let entry = &printable(&c.entry);
+    let (sig_style, sig) = signature_text(entry);
     println!(
         "    {style}{tag}{style:#} {DIM}{}{DIM:#}  {BOLD}{}{BOLD:#}  {sig_style}{sig}{sig_style:#}",
-        c.entry.kind.label(),
-        c.entry.name
+        entry.kind.label(),
+        entry.name
     );
-    println!("              {CYAN}{}{CYAN:#}", cut(&c.entry.command, all));
-    if let Some(w) = where_line(&c.entry) {
+    println!("              {CYAN}{}{CYAN:#}", cut(&entry.command, all));
+    if let Some(w) = where_line(entry) {
         println!("              {DIM}{}{DIM:#}", cut(&w, all));
     }
     for w in &c.what {
         println!("              {DIM}{}{DIM:#}", cut(w, all));
     }
     for f in &c.flags {
-        println!("              {YELLOW}! {f}{YELLOW:#}");
+        println!("              {YELLOW}! {}{YELLOW:#}", plain(f));
     }
 }
 
@@ -357,7 +436,7 @@ pub enum Verdict {
 impl Verdict {
     pub fn exit_code(self) -> i32 {
         match self {
-            Verdict::Changed | Verdict::BaselineMissing => 2,
+            Verdict::Changed | Verdict::BaselineMissing => 1,
             _ => 0,
         }
     }
@@ -376,13 +455,25 @@ pub fn verdict(d: &Diff, strict: bool) -> Verdict {
     }
 }
 
+/// One line for all the entries that only a newer BootWatch can see.
+fn first_look_line(d: &Diff) -> bool {
+    let n = d.changes.iter().filter(|c| c.is_first_look()).count();
+    if n > 0 {
+        println!(
+            "    {DIM}+ {} of the system itself, in places the baseline did not look at (--all lists them){DIM:#}",
+            plural(n, "entry", "entries")
+        );
+    }
+    n > 0
+}
+
 pub fn changes(d: &Diff, strict: bool, all: bool) {
     println!(
         "  {BOLD}Since the baseline of {}{BOLD:#}",
         when(&d.baseline_at)
     );
     for n in &d.notes {
-        println!("  {YELLOW}note:{YELLOW:#} {n}");
+        println!("  {YELLOW}note:{YELLOW:#} {}", plain(n));
     }
     let updates: Vec<&Change> = d
         .changes
@@ -394,14 +485,21 @@ pub fn changes(d: &Diff, strict: bool, all: bool) {
         .changes
         .iter()
         .filter(|c| c.change != ChangeKind::Updated || strict || all)
+        .filter(|c| all || !c.is_first_look())
     {
         print_change(c, all);
         any = true;
     }
+    any |= !all && first_look_line(d);
     if !updates.is_empty() && !strict && !all {
         println!(
-            "    {DIM}~ {} updated and still signed by the same publisher (--all lists them){DIM:#}",
-            plural(updates.len(), "file was", "files were")
+            "    {DIM}~ {} updated {} (--all lists them){DIM:#}",
+            plural(updates.len(), "file was", "files were"),
+            if updates.iter().all(|c| c.entry.packaged) {
+                "by the package it came with"
+            } else {
+                "and still signed by the same publisher"
+            }
         );
         any = true;
     }
@@ -464,9 +562,10 @@ pub fn accepting(d: &Diff) {
     if d.changes.is_empty() {
         println!("    {DIM}nothing new, removed or changed{DIM:#}");
     }
-    for c in &d.changes {
+    for c in d.changes.iter().filter(|c| !c.is_first_look()) {
         print_change(c, false);
     }
+    first_look_line(d);
     println!();
 }
 
@@ -476,6 +575,8 @@ pub fn accepting(d: &Diff) {
 pub struct Listed<'a> {
     #[serde(flatten)]
     pub entry: &'a Entry,
+    /// The MITRE ATT&CK technique that describes the place.
+    pub technique: &'static str,
     pub flags: Vec<String>,
 }
 
@@ -484,6 +585,7 @@ pub fn listed(s: &Snapshot) -> Vec<Listed<'_>> {
         .iter()
         .map(|e| Listed {
             entry: e,
+            technique: e.kind.technique(),
             flags: assess::flags(e),
         })
         .collect()
@@ -524,10 +626,11 @@ pub fn check_json<'a>(s: &'a Snapshot, d: Option<&'a Diff>, v: Verdict) -> Check
 }
 
 fn md_escape(s: &str) -> String {
-    s.replace('|', "\\|").replace('`', "'")
+    plain(s).replace('|', "\\|").replace('`', "'")
 }
 
 fn md_entry(out: &mut String, e: &Entry, flags: &[String], what: &[String]) {
+    let e = &printable(e);
     let (_, sig) = signature_text(e);
     let _ = writeln!(
         out,
@@ -540,6 +643,7 @@ fn md_entry(out: &mut String, e: &Entry, flags: &[String], what: &[String]) {
     if let Some(w) = where_line(e) {
         let _ = writeln!(out, "  - where: {}", md_escape(&w));
     }
+    let _ = writeln!(out, "  - technique: {}", e.kind.technique());
     if let Some(h) = e.file.as_ref().and_then(|f| f.sha256.as_deref()) {
         let _ = writeln!(out, "  - sha256: `{h}`");
     }

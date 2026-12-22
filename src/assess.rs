@@ -2,6 +2,7 @@
 //! changed between two snapshots. Both are fixed rules, written out below, so the same
 //! input always gives the same answer.
 
+use crate::content;
 use crate::model::{Entry, FileInfo, Kind, Signature, Snapshot};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -22,8 +23,23 @@ fn machine_wide(e: &Entry) -> bool {
         | Kind::AppInit
         | Kind::Lsa
         | Kind::Ifeo
-        | Kind::WmiSubscription => true,
-        Kind::Run | Kind::RunOnce | Kind::ActiveSetup => e.location.starts_with("HKLM"),
+        | Kind::WmiSubscription
+        | Kind::TriggerService
+        | Kind::RecoveryCommand
+        | Kind::Accessibility
+        | Kind::SignInProvider
+        | Kind::PrintMonitor
+        | Kind::TimeProvider
+        | Kind::AppCert
+        | Kind::NetshHelper => true,
+        Kind::Run
+        | Kind::RunOnce
+        | Kind::ActiveSetup
+        | Kind::LogonScript
+        | Kind::CommandAutoRun
+        | Kind::FileType
+        | Kind::Office => e.location.starts_with("HKLM"),
+        Kind::PowerShellProfile => !lower(&e.location).contains("\\users\\"),
         Kind::StartupFolder => lower(&e.location).contains("\\programdata\\"),
         Kind::Task => e.detail.as_deref().is_some_and(|d| {
             [
@@ -48,6 +64,38 @@ const SCRIPT_HOSTS: [&str; 7] = [
     "pwsh",
 ];
 
+/// The programs of the sign-in screen, and the name each one has inside its own file (which
+/// stays the same when the file is copied over another one).
+pub const SIGN_IN_TOOLS: [(&str, &str); 7] = [
+    ("sethc.exe", "sethc"),
+    ("utilman.exe", "utilman2"),
+    ("osk.exe", "osk"),
+    ("narrator.exe", "sr"),
+    ("magnify.exe", "screenmagnifier"),
+    ("displayswitch.exe", "displayswitch"),
+    ("atbroker.exe", "atbroker"),
+];
+
+/// `Utilman2.exe.mui` -> `utilman2`
+fn bare_name(original: &str) -> String {
+    let l = original.to_lowercase();
+    let l = l.strip_suffix(".mui").unwrap_or(&l);
+    l.strip_suffix(".exe").unwrap_or(l).to_string()
+}
+
+/// A sign-in screen tool whose file is another program: the "sticky keys" trick, which gives
+/// a command prompt as SYSTEM to anyone in front of the computer.
+fn replaced_tool(e: &Entry) -> Option<&str> {
+    let f = e.file.as_ref()?;
+    let original = f.original_name.as_deref()?;
+    let (exe, inside) = SIGN_IN_TOOLS
+        .iter()
+        .find(|(exe, _)| e.name.eq_ignore_ascii_case(exe))?;
+    let found = bare_name(original);
+    let own = exe.trim_end_matches(".exe");
+    (found != *inside && found != own).then_some(original)
+}
+
 /// Why an entry deserves a look. An empty list means nothing stood out, not that it is safe.
 pub fn flags(e: &Entry) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -61,7 +109,34 @@ pub fn flags(e: &Entry) -> Vec<String> {
         Kind::AppInit => {
             out.push("AppInit DLLs are loaded into most programs: rarely legitimate".into())
         }
-        Kind::Preload => out.push("loaded into every program: rarely legitimate".into()),
+        Kind::Preload | Kind::AppCert => {
+            out.push("loaded into every program: rarely legitimate".into())
+        }
+        Kind::FileType => out.push(
+            "changes what happens when programs or settings are opened: rarely legitimate".into(),
+        ),
+        Kind::Office if e.name == "Office test" => {
+            out.push("a key Office reads but nothing legitimate creates".into())
+        }
+        Kind::RecoveryCommand => {
+            out.push("runs a program as SYSTEM when a service fails: rarely used".into())
+        }
+        Kind::ComOverride
+            if e.detail.as_deref().is_some_and(|d| {
+                lower(d).contains("in place of c:\\windows\\")
+                    || lower(d).contains("in place of %systemroot%\\")
+                    || lower(d).contains("a class of windows")
+            }) =>
+        {
+            out.push("takes the place of a part of Windows for this account".into())
+        }
+        Kind::Accessibility => {
+            if let Some(original) = replaced_tool(e) {
+                out.push(format!(
+                    "this file is really another program ({original}): a known way to get in without a password"
+                ));
+            }
+        }
         Kind::WmiSubscription => wmi_flags(e, &mut out),
         Kind::Winlogon | Kind::BootExecute
             if e.detail.as_deref() == Some("not the Windows default") =>
@@ -89,32 +164,14 @@ pub fn flags(e: &Entry) -> Vec<String> {
             program.trim_end_matches(".exe")
         ));
     }
-    if (cmd.contains("powershell") || cmd.contains("pwsh"))
-        && cmd.split_whitespace().any(encoded_switch)
-    {
-        out.push("hidden (encoded) PowerShell command".into());
-    }
     if cmd.contains("http://") || cmd.contains("https://") || cmd.contains("ftp://") {
         out.push("contains a web address".into());
     }
-    let fetch = cmd.contains("curl ") || cmd.contains("wget ");
-    let shell_word = |w: &str| {
-        let w = w.rsplit('/').next().unwrap_or(w);
-        matches!(
-            w,
-            "sh" | "bash" | "dash" | "zsh" | "ksh" | "python" | "python3" | "perl"
-        )
-    };
-    // `curl x | sh`, `curl x | sudo bash`, but not `curl x || sh y` or `curl x | sha256sum`.
-    let piped_to_shell = cmd.replace("||", ";").split('|').skip(1).any(|part| {
-        part.split_whitespace()
-            .find(|w| !matches!(*w, "sudo" | "env" | "-e") && !w.contains('='))
-            .is_some_and(shell_word)
-    });
-    let process_substitution = cmd.contains("<(curl") || cmd.contains("<(wget");
-    if (fetch && piped_to_shell) || process_substitution {
-        out.push("downloads and runs a script".into());
-    }
+    out.extend(
+        content::line_signs(&e.command)
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // An unquoted path with spaces: Windows tries each part up to a space first, so a
     // program planted at C:\Program.exe would run instead (a known way to gain rights).
     // Drivers are loaded by the kernel from the exact path, so spaces do not matter there.
@@ -132,7 +189,8 @@ pub fn flags(e: &Entry) -> Vec<String> {
                 .into(),
         );
     }
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|f| seen.insert(f.clone()));
     out
 }
 
@@ -152,13 +210,6 @@ fn wmi_flags(e: &Entry, out: &mut Vec<String>) {
     if e.command.contains(SCRIPT_IN_WMI) {
         out.push("the script is kept inside WMI, not in a file".into());
     }
-}
-
-/// `-e`, `-ec`, `-enc` ... `-encodedcommand`: every abbreviation PowerShell accepts.
-fn encoded_switch(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
-    let w = word.trim_start_matches(['-', '/']);
-    word.len() > w.len() && !w.is_empty() && (w == "ec" || "encodedcommand".starts_with(w))
 }
 
 /// Hidden folders in home folders that tools commonly install programs into.
@@ -185,6 +236,13 @@ const USUAL_HIDDEN: [&str; 20] = [
     ".vscode-server",
 ];
 
+fn is_script(path: &str) -> bool {
+    let p = path.to_lowercase();
+    [".ps1", ".psm1", ".vbs", ".js", ".wsf"]
+        .iter()
+        .any(|x| p.ends_with(x))
+}
+
 fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String>) {
     if !f.exists {
         out.push("the file it runs is missing".into());
@@ -196,7 +254,22 @@ fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String
     {
         out.push(format!("the file could not be checked: {p}"));
     }
+    let intact = f.package.as_ref().is_some_and(|p| p.intact && !p.config);
+    if let Some(p) = f.package.as_ref().filter(|p| !p.intact && !p.config) {
+        out.push(format!(
+            "not the file that the package {} installed: it was changed or replaced",
+            p.name
+        ));
+    }
+    // What a script of an installed package does is the package's business.
+    if !intact {
+        for sign in &f.signs {
+            out.push(format!("the script {sign}"));
+        }
+    }
     match &f.signature {
+        // Scripts are hardly ever signed: saying so for each one would hide what matters.
+        Signature::Unsigned if is_script(&f.path) => {}
         Signature::Unsigned => out.push("not signed".into()),
         Signature::Invalid { reason } => {
             out.push(format!("signature does not check out: {reason}"))
@@ -220,7 +293,7 @@ fn file_flags(e: &Entry, f: &FileInfo, windows_style: bool, out: &mut Vec<String
             .any(|t| path.starts_with(t))
         {
             out.push("runs from a temporary folder".into());
-        } else if e.kind != Kind::ShellStartup
+        } else if !matches!(e.kind, Kind::ShellStartup | Kind::SessionScript)
             && path.split('/').any(|c| {
                 c.len() > 1 && c.starts_with('.') && c != ".." && !USUAL_HIDDEN.contains(&c)
             })
@@ -255,7 +328,12 @@ const HOSTS: [&str; 6] = [
     "regsvr32",
 ];
 
-/// Entries hidden from `list` unless --all: Microsoft's own signed files, with no flags.
+/// Entries hidden from `list` unless --all: the system's own, as far as that can be checked.
+pub fn is_the_systems(e: &Entry) -> bool {
+    e.packaged || is_microsoft(e)
+}
+
+/// Microsoft's own signed files, with no flags.
 /// Not when Microsoft's file is only a host (cmd, a script host, rundll32) for something else.
 pub fn is_microsoft(e: &Entry) -> bool {
     let p = program_name(&e.command);
@@ -288,6 +366,10 @@ pub enum ChangeKind {
     Unchecked,
 }
 
+/// Said of an entry in a place the baseline never looked at: new to BootWatch, not
+/// necessarily to the computer.
+pub const FIRST_LOOK: &str = "the baseline did not look at this place";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Change {
     pub change: ChangeKind,
@@ -305,6 +387,17 @@ pub struct Diff {
     pub changes: Vec<Change>,
     /// Said when the two snapshots were not taken the same way.
     pub notes: Vec<String>,
+}
+
+impl Change {
+    /// The system's own, unflagged, and in a place the baseline did not look at: after an
+    /// upgrade of BootWatch there are hundreds of these, and none says anything changed.
+    pub fn is_first_look(&self) -> bool {
+        self.change == ChangeKind::New
+            && self.what.iter().any(|w| w == FIRST_LOOK)
+            && self.flags.is_empty()
+            && is_the_systems(&self.entry)
+    }
 }
 
 impl Diff {
@@ -392,6 +485,7 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
                 Kind::WmiSubscription => {
                     "its definition changed (the consumer, a filter or a binding)"
                 }
+                Kind::Pam => "the sign-in rules that use it changed",
                 _ => "its definition changed (the unit file or a drop-in)",
             }
             .into(),
@@ -466,12 +560,25 @@ fn compare(old: &Entry, new: &Entry) -> Option<(ChangeKind, Vec<String>)> {
             a.original_name.as_deref().unwrap_or("?")
         ));
     }
-    // Never an update when the new file has a flag of its own.
-    let kind = if file_only && what.len() == 1 && signed_same && flags(new).is_empty() {
-        ChangeKind::Updated
-    } else {
-        ChangeKind::Changed
+    // Or an update of an installed package: everything the entry consists of is now exactly
+    // what the package brought, and it came from the same package before.
+    let package = |e: &Entry| {
+        e.file
+            .as_ref()
+            .and_then(|f| f.package.as_ref())
+            .map(|p| p.name.clone())
     };
+    // The sign-in rules are not a package's: only the module file is, so a change in the
+    // rules is never an update.
+    let rules_same = new.kind != Kind::Pam || old.definition == new.definition;
+    let packaged = old.packaged && new.packaged && package(old) == package(new) && rules_same;
+    // Never an update when the new file has a flag of its own.
+    let kind =
+        if flags(new).is_empty() && (packaged || (file_only && what.len() == 1 && signed_same)) {
+            ChangeKind::Updated
+        } else {
+            ChangeKind::Changed
+        };
     Some((kind, what))
 }
 
@@ -485,7 +592,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
             None => changes.push(Change {
                 change: ChangeKind::New,
                 entry: (*e).clone(),
-                what: Vec::new(),
+                what: if e.kind.looked_for_in(old) {
+                    Vec::new()
+                } else {
+                    vec![FIRST_LOOK.into()]
+                },
                 flags: flags(e),
             }),
             Some(o) => {
@@ -553,7 +664,14 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
             old.os, old.scope, new.os, new.scope
         ));
     }
+    if old.version != new.version && !changes.is_empty() {
+        notes.push(format!(
+            "the baseline was saved by BootWatch {}: this version ({}) finds more, such as the script behind a command, so some entries differ for that reason only",
+            old.version, new.version
+        ));
+    }
     // New entries of a kind the baseline did not look at, or could not fully read.
+    let mut not_looked: Vec<&str> = Vec::new();
     let mut new_kinds: Vec<Kind> = changes
         .iter()
         .filter(|c| c.change == ChangeKind::New)
@@ -562,16 +680,19 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Diff {
     new_kinds.dedup();
     for k in new_kinds {
         if !k.looked_for_in(old) {
-            notes.push(format!(
-                "the baseline was saved by a BootWatch that did not look at {}s: they show as new this once (`bootwatch accept` records them)",
-                k.label()
-            ));
+            not_looked.push(k.label());
         } else if old.incomplete.contains(&k) {
             notes.push(format!(
                 "some {} places could not be read when the baseline was saved: entries there may show as new",
                 k.label()
             ));
         }
+    }
+    if !not_looked.is_empty() {
+        notes.push(format!(
+            "the baseline was saved by a BootWatch that did not look at some places yet ({}): what is there shows as new this once (`bootwatch accept` records it)",
+            not_looked.join(", ")
+        ));
     }
     if old.elevated != new.elevated {
         let (a, b) = if old.elevated {
@@ -611,16 +732,12 @@ mod tests {
 
     pub fn file(path: &str, sha: &str, sig: Signature) -> FileInfo {
         FileInfo {
-            path: path.into(),
             exists: true,
             size: Some(1),
             modified: Some("2026-01-01T00:00:00Z".into()),
             sha256: Some(sha.into()),
             signature: sig,
-            problem: None,
-            world_writable: false,
-            original_name: None,
-            mode: None,
+            ..FileInfo::at(path)
         }
     }
 
@@ -633,6 +750,7 @@ mod tests {
             detail: None,
             file: f,
             definition: None,
+            packaged: false,
         }
     }
 
@@ -998,16 +1116,16 @@ mod tests {
     #[test]
     fn flag_details() {
         assert!(
-            encoded_switch("-e")
-                && encoded_switch("-En")
-                && encoded_switch("/encodedCommand")
-                && encoded_switch("-ec")
+            content::encoded_switch("-e")
+                && content::encoded_switch("-En")
+                && content::encoded_switch("/encodedCommand")
+                && content::encoded_switch("-ec")
         );
         assert!(
-            !encoded_switch("-ep")
-                && !encoded_switch("-executionpolicy")
-                && !encoded_switch("enc")
-                && !encoded_switch("-")
+            !content::encoded_switch("-ep")
+                && !content::encoded_switch("-executionpolicy")
+                && !content::encoded_switch("enc")
+                && !content::encoded_switch("-")
         );
         let sha = entry(
             Kind::Cron,
@@ -1174,6 +1292,104 @@ mod tests {
     }
 
     #[test]
+    fn a_command_prompt_behind_the_sticky_keys() {
+        let tool = |name: &str, original: &str| {
+            let mut f = file(
+                &format!(r"C:\Windows\System32\{name}"),
+                "aa",
+                signed("Microsoft Windows"),
+            );
+            f.original_name = Some(original.into());
+            let mut e = entry(
+                Kind::Accessibility,
+                r"C:\Windows\System32",
+                name,
+                r"C:\Windows\System32\x.exe",
+                Some(f),
+            );
+            e.detail = Some("can be started at the sign-in screen, as SYSTEM".into());
+            flags(&e)
+        };
+        // the names on a real Windows 11
+        assert!(tool("sethc.exe", "sethc.exe.mui").is_empty());
+        assert!(tool("utilman.exe", "utilman2.exe.mui").is_empty());
+        assert!(tool("narrator.exe", "SR.exe.mui").is_empty());
+        assert!(tool("atbroker.exe", "ATBroker.exe").is_empty());
+        // signed by Microsoft, and still wrong
+        let f = tool("sethc.exe", "Cmd.Exe.MUI");
+        assert!(f.len() == 1 && f[0].contains("Cmd.Exe.MUI"), "{f:?}");
+    }
+
+    #[test]
+    fn com_overrides_of_windows_are_flagged_and_others_are_not() {
+        let com = |detail: &str| {
+            let f = file(
+                r"C:\Users\a\AppData\Local\App\a.dll",
+                "aa",
+                signed("App Ltd"),
+            );
+            let mut e = entry(
+                Kind::ComOverride,
+                r"HKCU\SOFTWARE\Classes\CLSID",
+                "x",
+                r"C:\Users\a\AppData\Local\App\a.dll",
+                Some(f),
+            );
+            e.detail = Some(detail.into());
+            flags(&e).len()
+        };
+        assert_eq!(
+            com(r"used by this account in place of C:\Windows\System32\x.dll"),
+            1
+        );
+        assert_eq!(
+            com(r"used by this account in place of %SystemRoot%\system32\x.dll"),
+            1
+        );
+        assert_eq!(
+            com(r"used by this account in place of C:\Program Files\App\a.dll"),
+            0
+        );
+    }
+
+    #[test]
+    fn package_updates_and_replaced_files() {
+        let made = |sha: &str, intact: bool, package: &str| {
+            let mut f = file("/usr/sbin/sshd", sha, Signature::NotChecked);
+            f.package = Some(crate::model::Package {
+                name: package.into(),
+                intact,
+                config: false,
+            });
+            let mut e = entry(
+                Kind::Systemd,
+                "/etc/systemd",
+                "ssh.service",
+                "/usr/sbin/sshd",
+                Some(f),
+            );
+            e.packaged = intact;
+            snap(vec![e])
+        };
+        let kind = |a: &Snapshot, b: &Snapshot| diff(a, b).changes[0].change;
+        let base = made("aa", true, "openssh-server");
+        assert_eq!(
+            kind(&base, &made("bb", true, "openssh-server")),
+            ChangeKind::Updated
+        );
+        assert_eq!(
+            kind(&base, &made("bb", false, "openssh-server")),
+            ChangeKind::Changed
+        );
+        assert_eq!(kind(&base, &made("bb", true, "other")), ChangeKind::Changed);
+        // a baseline that already held a replaced file: putting it right is shown
+        assert_eq!(
+            kind(&made("bb", false, "openssh-server"), &base),
+            ChangeKind::Changed
+        );
+    }
+
+    #[test]
     fn wmi_flags_and_defaults() {
         let f = flags(&wmi_entry("CommandLineEventConsumer", "calc.exe", true));
         assert!(f.iter().any(|x| x.contains("persistence")), "{f:?}");
@@ -1260,7 +1476,7 @@ mod tests {
         assert_eq!(d.changes[0].change, ChangeKind::New);
         assert_eq!(d.notes.len(), 1);
         assert!(
-            d.notes[0].contains("did not look at WMI subscriptions"),
+            d.notes[0].contains("did not look at some places yet (WMI subscription)"),
             "{:?}",
             d.notes
         );

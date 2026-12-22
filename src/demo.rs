@@ -5,16 +5,12 @@ use crate::model::{Entry, FileInfo, Kind, SNAPSHOT_SCHEMA, Signature, Snapshot, 
 
 fn file(path: &str, sha: &str, sig: Signature) -> Option<FileInfo> {
     Some(FileInfo {
-        path: path.into(),
         exists: true,
         size: Some(1_048_576),
         modified: Some("2026-11-02T10:00:00Z".into()),
         sha256: Some(sha.repeat(64 / sha.len())),
         signature: sig,
-        problem: None,
-        world_writable: false,
-        original_name: None,
-        mode: None,
+        ..FileInfo::at(path)
     })
 }
 
@@ -41,6 +37,7 @@ fn entry(
         detail: detail.map(String::from),
         file: f,
         definition: None,
+        packaged: false,
     }
 }
 
@@ -166,13 +163,42 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
         ),
     );
     wmi.definition = Some("9f".repeat(32));
+    let sticky = |sha: &str, original: &str| {
+        let path = r"C:\Windows\System32\sethc.exe";
+        let mut f = file(path, sha, signed("Microsoft Windows"));
+        if let Some(f) = &mut f {
+            f.original_name = Some(original.into());
+        }
+        entry(
+            Kind::Accessibility,
+            r"C:\Windows\System32",
+            "sethc.exe",
+            path,
+            Some("can be started at the sign-in screen, as SYSTEM"),
+            f,
+        )
+    };
     let baseline = snapshot(
         "2026-11-02T09:00:00Z",
-        vec![defender.clone(), chat_old, backup_old, printer],
+        vec![
+            defender.clone(),
+            chat_old,
+            backup_old,
+            printer,
+            sticky("51", "sethc.exe.mui"),
+        ],
     );
     let now = snapshot(
         "2026-12-12T09:00:00Z",
-        vec![defender, chat_new, backup_new, updater, service, wmi],
+        vec![
+            defender,
+            chat_new,
+            backup_new,
+            updater,
+            service,
+            wmi,
+            sticky("52", "Cmd.Exe.MUI"),
+        ],
     );
     (baseline, now)
 }
@@ -207,6 +233,13 @@ mod tests {
         assert_eq!(wmi.change, ChangeKind::New);
         assert!(wmi.flags.iter().any(|f| f.contains("persistence")));
         assert!(wmi.flags.iter().any(|f| f.contains("script host")));
+        let keys = d
+            .changes
+            .iter()
+            .find(|c| c.entry.kind == Kind::Accessibility)
+            .unwrap();
+        assert_eq!(keys.change, ChangeKind::Changed);
+        assert!(keys.flags[0].contains("another program"));
         assert!(d.notes.is_empty(), "{:?}", d.notes);
     }
 }

@@ -5,10 +5,14 @@
 //! `ExecStart`), timers, cron (system files, cron.d, the periodic folders and user crontabs),
 //! desktop autostart files, rc.local, ld.so.preload, init scripts linked into runlevels
 //! 2, 3 and 5, and shell startup files (system-wide and in every readable home folder).
+//! The less common places are in `places`.
 
 use crate::fileinfo::{Cache, inspect};
 use crate::model::{Entry, Kind};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+mod places;
 
 pub struct Linux<'a> {
     pub root: PathBuf,
@@ -17,6 +21,8 @@ pub struct Linux<'a> {
     /// Kinds with a place that could not be read.
     pub incomplete: Vec<Kind>,
     pub cache: &'a mut Cache,
+    /// The files that set an entry up (its position in `entries`): a unit file, a crontab.
+    origins: HashMap<usize, Vec<String>>,
 }
 
 /// `/etc/x` as it is on the system being looked at.
@@ -73,6 +79,13 @@ const PATH_DIRS: [&str; 6] = [
 ];
 
 impl Linux<'_> {
+    /// Says which files (paths under the root) set up the entry added last.
+    fn defined_by(&mut self, files: Vec<String>) {
+        if let Some(last) = self.entries.len().checked_sub(1) {
+            self.origins.insert(last, files);
+        }
+    }
+
     fn file(&mut self, rel: &str) -> crate::model::FileInfo {
         let p = self.root.join(resolve(&self.root, rel));
         inspect(&p, &shown(rel), self.cache, false)
@@ -156,10 +169,12 @@ impl Linux<'_> {
         // first one says little, so the line itself is the record.
         // Redirections (`>/dev/null 2>&1`) do not run anything, so they are left out first.
         let plain = without_redirections(&command);
-        let shell = kind == Kind::Cron
-            && ["&", "|", ";", "`", "$(", "<("]
-                .iter()
-                .any(|op| plain.contains(op));
+        let shell = matches!(
+            kind,
+            Kind::Cron | Kind::Anacron | Kind::Pam | Kind::NetworkHook
+        ) && ["&", "|", ";", "`", "$(", "<("]
+            .iter()
+            .any(|op| plain.contains(op));
         let file = if shell {
             None
         } else {
@@ -173,6 +188,7 @@ impl Linux<'_> {
             detail,
             file,
             definition: None,
+            packaged: false,
         });
     }
 
@@ -187,7 +203,9 @@ impl Linux<'_> {
             detail,
             file,
             definition: None,
+            packaged: false,
         });
+        self.defined_by(vec![rel.to_string()]);
     }
 
     /// Home folders that can be read. One that cannot is reported once, not file by file.
@@ -235,12 +253,21 @@ impl Linux<'_> {
     }
 
     pub fn collect(&mut self) {
-        let sections: [crate::model::Section<Self>; 5] = [
+        let sections: [crate::model::Section<Self>; 14] = [
             (Self::systemd, &[Kind::Systemd]),
             (Self::cron, &[Kind::Cron]),
             (Self::autostart, &[Kind::Autostart]),
             (Self::rc, &[Kind::RcLocal, Kind::Preload, Kind::InitScript]),
             (Self::shells, &[Kind::ShellStartup]),
+            (Self::anacron, &[Kind::Anacron]),
+            (Self::at_jobs, &[Kind::AtJob]),
+            (Self::generators, &[Kind::Generator]),
+            (Self::udev, &[Kind::Udev]),
+            (Self::kernel_modules, &[Kind::KernelModule]),
+            (Self::pam, &[Kind::Pam]),
+            (Self::network_hooks, &[Kind::NetworkHook]),
+            (Self::login_messages, &[Kind::LoginMessage]),
+            (Self::sessions, &[Kind::SessionScript]),
         ];
         for (section, kinds) in sections {
             let before = self.gaps.len();
@@ -249,6 +276,7 @@ impl Linux<'_> {
                 self.incomplete.extend_from_slice(kinds);
             }
         }
+        self.check_packages();
     }
 
     // ---- systemd ----
@@ -541,6 +569,7 @@ impl Linux<'_> {
                     if let Some(last) = self.entries.last_mut() {
                         last.definition = definition;
                     }
+                    self.defined_by(defined_by);
                 }
             }
         }
@@ -579,6 +608,7 @@ impl Linux<'_> {
             let command = words[skip..].join(" ");
             let detail = Some(format!("{schedule}, as {user}"));
             self.add(Kind::Cron, shown(rel), words.join(" "), command, detail);
+            self.defined_by(vec![rel.to_string()]);
         }
     }
 
@@ -701,6 +731,7 @@ impl Linux<'_> {
                     detail: Some("loaded into every program that starts".into()),
                     file,
                     definition: None,
+                    packaged: false,
                 });
             }
         }
@@ -723,6 +754,7 @@ impl Linux<'_> {
                     .map(|l| normalize_dots(&l))
                     .unwrap_or_else(|| shown(&format!("{rel}/{name}")));
                 let file = Some(self.file(&script));
+                let origin = script.trim_start_matches('/').to_string();
                 self.entries.push(Entry {
                     kind: Kind::InitScript,
                     location: shown(&rel),
@@ -731,7 +763,9 @@ impl Linux<'_> {
                     detail: Some(format!("starts in runlevel {level}")),
                     file,
                     definition: None,
+                    packaged: false,
                 });
+                self.defined_by(vec![origin]);
             }
         }
     }
@@ -946,6 +980,7 @@ pub fn collect(root: &Path, cache: &mut Cache) -> (Vec<Entry>, Vec<String>, Vec<
         gaps: Vec::new(),
         incomplete: Vec::new(),
         cache,
+        origins: HashMap::new(),
     };
     l.collect();
     l.gaps.sort();

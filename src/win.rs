@@ -16,6 +16,8 @@ use windows_sys::Win32::System::Registry::{
     RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
 };
 
+mod places;
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -609,6 +611,7 @@ pub type Found = (Entry, Option<String>);
 
 struct Collector {
     windir: String,
+    path: Vec<String>,
     found: Vec<Found>,
     gaps: Vec<String>,
 }
@@ -654,6 +657,7 @@ impl Collector {
             expand: &expand,
             exists: &exists,
             windir: self.windir.clone(),
+            path: self.path.clone(),
         };
         cmdline::target(command, &env)
     }
@@ -688,6 +692,7 @@ impl Collector {
                 detail,
                 file: None,
                 definition: None,
+                packaged: false,
             },
             target,
         ));
@@ -761,63 +766,72 @@ impl Collector {
         ];
         for (base, rel, hive) in folders {
             let Some(base) = base else { continue };
-            let dir = Path::new(&base).join(rel);
             let off = self.turned_off(hive, "StartupFolder");
-            let rd = match std::fs::read_dir(&dir) {
-                Ok(rd) => rd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    self.gaps.push(format!("{}: {e}", dir.display()));
-                    continue;
-                }
-            };
-            let mut files: Vec<_> = rd.flatten().filter(|e| e.path().is_file()).collect();
-            files.sort_by_key(|e| e.file_name());
-            for f in files {
-                let name = f.file_name().to_string_lossy().into_owned();
-                if name.eq_ignore_ascii_case("desktop.ini") {
-                    continue;
-                }
-                let path = f.path();
-                let off_detail = off
-                    .contains(&name.to_lowercase())
-                    .then_some("turned off in Task Manager");
-                let is_link = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-                let (command, target, detail) = if is_link {
-                    match shortcut(&path) {
-                        Some((t, args)) if !t.is_empty() => {
-                            let cmd = if args.is_empty() {
-                                format!("\"{t}\"")
-                            } else {
-                                format!("\"{t}\" {args}")
-                            };
-                            (cmd, Some(t), Some("shortcut".to_string()))
-                        }
-                        _ => (
-                            "(shortcut without a file target)".into(),
-                            None,
-                            Some("shortcut".into()),
-                        ),
-                    }
-                } else {
-                    let p = path.display().to_string();
-                    (format!("\"{p}\""), Some(p), None)
-                };
-                let detail = match (detail, off_detail) {
-                    (Some(d), Some(o)) => Some(format!("{d}; {o}")),
-                    (d, o) => d.or(o.map(String::from)),
-                };
-                self.push_with(
-                    Kind::StartupFolder,
-                    dir.display().to_string(),
-                    name,
-                    command,
-                    detail,
-                    target,
-                );
+            self.startup_folder(Kind::StartupFolder, &Path::new(&base).join(rel), &off, None);
+        }
+    }
+
+    /// Every file in a folder whose files are opened by themselves. `off`: the names (lower
+    /// case) turned off in Task Manager.
+    fn startup_folder(&mut self, kind: Kind, dir: &Path, off: &[String], note: Option<&str>) {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.gaps.push(format!("{}: {e}", dir.display()));
+                return;
             }
+        };
+        let mut files: Vec<_> = rd.flatten().filter(|e| e.path().is_file()).collect();
+        files.sort_by_key(|e| e.file_name());
+        for f in files {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let path = f.path();
+            let off_detail = off
+                .contains(&name.to_lowercase())
+                .then_some("turned off in Task Manager");
+            let is_link = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            let (command, target, detail) = if is_link {
+                match shortcut(&path) {
+                    Some((t, args)) if !t.is_empty() => {
+                        let cmd = if args.is_empty() {
+                            format!("\"{t}\"")
+                        } else {
+                            format!("\"{t}\" {args}")
+                        };
+                        (cmd, Some(t), Some("shortcut".to_string()))
+                    }
+                    _ => (
+                        "(shortcut without a file target)".into(),
+                        None,
+                        Some("shortcut".into()),
+                    ),
+                }
+            } else {
+                let p = path.display().to_string();
+                (format!("\"{p}\""), Some(p), None)
+            };
+            let detail = match (detail, off_detail) {
+                (Some(d), Some(o)) => Some(format!("{d}; {o}")),
+                (d, o) => d.or(o.map(String::from)),
+            };
+            let detail = match (note, detail) {
+                (Some(n), Some(d)) => Some(format!("{n}; {d}")),
+                (n, d) => d.or(n.map(String::from)),
+            };
+            self.push_with(
+                kind,
+                dir.display().to_string(),
+                name,
+                command,
+                detail,
+                target,
+            );
         }
     }
 
@@ -916,9 +930,31 @@ impl Collector {
             let (Some(start), Some(kind)) = (s.dword("Start"), s.dword("Type")) else {
                 continue;
             };
-            // 0 boot, 1 system, 2 automatic. 3 manual and 4 disabled do not start on their own.
             // 0x80: an instance of a per-user service, renamed at every sign-in; its template is listed.
-            if start > 2 || kind & 0x80 != 0 {
+            if kind & 0x80 != 0 {
+                continue;
+            }
+            if start < 4
+                && let Some(Value::Bin(actions)) = s.get("FailureActions")
+                && places::runs_on_failure(&actions)
+                && let Some(cmd) = s.text("FailureCommand").filter(|c| !c.trim().is_empty())
+            {
+                self.push(
+                    Kind::RecoveryCommand,
+                    format!(r"HKLM\{base}"),
+                    name.clone(),
+                    cmd,
+                    Some(format!("runs as SYSTEM when the service {name} fails")),
+                );
+            }
+            // 0 boot, 1 system, 2 automatic. 3 is manual, unless a trigger starts it;
+            // 4 is disabled.
+            let triggers = match start {
+                0..=2 => Vec::new(),
+                3 => places::start_triggers(&s),
+                _ => continue,
+            };
+            if start == 3 && triggers.is_empty() {
                 continue;
             }
             let driver = kind & 0x0B != 0 && kind & 0x30 == 0;
@@ -930,10 +966,11 @@ impl Collector {
             };
             let delayed = s.dword("DelayedAutostart") == Some(1);
             let when = match start {
-                0 => "at boot",
-                1 => "during system start",
-                _ if delayed => "automatic, delayed",
-                _ => "automatic",
+                0 => "at boot".to_string(),
+                1 => "during system start".to_string(),
+                3 => triggers.join(", "),
+                _ if delayed => "automatic, delayed".to_string(),
+                _ => "automatic".to_string(),
             };
             let mut detail = format!("starts {when}");
             if !driver {
@@ -954,7 +991,11 @@ impl Collector {
                     (image, t)
                 }
             };
-            let kind = if driver { Kind::Driver } else { Kind::Service };
+            let kind = match (start, driver) {
+                (3, _) => Kind::TriggerService,
+                (_, true) => Kind::Driver,
+                _ => Kind::Service,
+            };
             self.push_with(
                 kind,
                 format!(r"HKLM\{base}"),
@@ -1130,8 +1171,8 @@ impl Collector {
     }
 
     /// What a COM class runs: a DLL, a program, or a service.
-    fn clsid_server(&self, clsid: &str) -> ComServer {
-        for hive in [Hive::Cu, Hive::Lm] {
+    fn clsid_server(&self, clsid: &str, hives: &[Hive]) -> ComServer {
+        for &hive in hives {
             let Opened::Key(k) =
                 open_under(hive.handle(), &format!(r"SOFTWARE\Classes\CLSID\{clsid}"))
             else {
@@ -1241,7 +1282,7 @@ impl Collector {
                 }
                 Action::Com { clsid, data: _ } => {
                     // The handler's data is left out: some tasks put a fresh id in it each time.
-                    let (line, target) = match self.clsid_server(&clsid) {
+                    let (line, target) = match self.clsid_server(&clsid, &[Hive::Cu, Hive::Lm]) {
                         ComServer::File(f) => {
                             let t = if f.trim_start().starts_with('"') {
                                 self.target(&f)
@@ -1701,25 +1742,73 @@ pub fn parse_task(xml: &str) -> ParsedTask {
     out
 }
 
+/// The folders of the PATH as saved in the registry: the computer's, then this account's.
+/// Not this process's own PATH, which can differ from one terminal to the next.
+fn path_folders() -> Vec<String> {
+    let saved = [
+        (
+            Hive::Lm,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (Hive::Cu, "Environment"),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for (hive, key) in saved {
+        let Opened::Key(k) = open_under(hive.handle(), key) else {
+            continue;
+        };
+        for p in expand(&k.text("Path").unwrap_or_default()).split(';') {
+            let p = p.trim().trim_matches('"');
+            if p.contains(":\\") && !out.iter().any(|o| o.eq_ignore_ascii_case(p)) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Collects every entry this user can read. Files are looked at afterwards, by the caller.
 pub fn collect() -> Collected {
     let _com = Com::init();
     let mut c = Collector {
         windir: windir(),
+        path: path_folders(),
         found: Vec::new(),
         gaps: Vec::new(),
     };
-    let sections: [crate::model::Section<Collector>; 10] = [
+    let sections: [crate::model::Section<Collector>; 24] = [
         (Collector::run_keys, &[Kind::Run, Kind::RunOnce]),
         (Collector::startup_folders, &[Kind::StartupFolder]),
         (Collector::winlogon, &[Kind::Winlogon, Kind::BootExecute]),
-        (Collector::services, &[Kind::Service, Kind::Driver]),
+        (
+            Collector::services,
+            &[
+                Kind::Service,
+                Kind::Driver,
+                Kind::TriggerService,
+                Kind::RecoveryCommand,
+            ],
+        ),
         (Collector::tasks, &[Kind::Task]),
         (Collector::ifeo, &[Kind::Ifeo]),
         (Collector::appinit, &[Kind::AppInit]),
         (Collector::active_setup, &[Kind::ActiveSetup]),
         (Collector::lsa, &[Kind::Lsa]),
         (Collector::wmi, &[Kind::WmiSubscription]),
+        (Collector::logon_scripts, &[Kind::LogonScript]),
+        (Collector::other_users, &[Kind::OtherUser]),
+        (Collector::accessibility, &[Kind::Accessibility]),
+        (Collector::sign_in_providers, &[Kind::SignInProvider]),
+        (Collector::print, &[Kind::PrintMonitor]),
+        (Collector::time_providers, &[Kind::TimeProvider]),
+        (Collector::appcert, &[Kind::AppCert]),
+        (Collector::netsh, &[Kind::NetshHelper]),
+        (Collector::powershell_profiles, &[Kind::PowerShellProfile]),
+        (Collector::command_autorun, &[Kind::CommandAutoRun]),
+        (Collector::screensaver, &[Kind::Screensaver]),
+        (Collector::file_types, &[Kind::FileType]),
+        (Collector::com_overrides, &[Kind::ComOverride]),
+        (Collector::office, &[Kind::Office]),
     ];
     let mut incomplete = Vec::new();
     for (section, kinds) in sections {
